@@ -130,5 +130,5 @@ supported in part by NSF grants DMS-2312173 and ECCS-2433631. Portions of
 this research were conducted with the advanced computing resources provided by
 Texas A&M High Performance Research Computing.
 
-The codebase (`utkface/`) and the documentation in this repository were
+The codebase and the documentation in this repository were
 reorganized with the assistance of Claude (Anthropic). 
