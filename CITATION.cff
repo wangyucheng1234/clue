@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "CLUE: Correlated Latent Uncertainty for Single-Pass Deep Uncertainty Estimation"
+type: software
+authors:
+  - family-names: Wang
+    given-names: Yucheng
+    affiliation: Texas A&M University
+  - family-names: Zhao
+    given-names: Wenyuan
+    affiliation: Texas A&M University
+  - family-names: Zhang
+    given-names: Weifeng
+    affiliation: Texas A&M University
+  - family-names: Tian
+    given-names: Chao
+    affiliation: Texas A&M University
+  - family-names: Qian
+    given-names: Xiaoning
+    affiliation: Texas A&M University
+repository-code: "https://github.com/wangyucheng1234/clue-implementation"
+url: "https://openreview.net/forum?id=bJi84wx0rb"
+keywords:
+  - uncertainty quantification
+  - evidential deep learning
+  - Bayesian deep learning
+  - kernel methods
+preferred-citation:
+  type: conference-paper
+  title: "CLUE: Correlated Latent Uncertainty for Single-Pass Deep Uncertainty Estimation"
+  authors:
+    - family-names: Wang
+      given-names: Yucheng
+    - family-names: Zhao
+      given-names: Wenyuan
+    - family-names: Zhang
+      given-names: Weifeng
+    - family-names: Tian
+      given-names: Chao
+    - family-names: Qian
+      given-names: Xiaoning
+  collection-title: "Advances in Neural Information Processing Systems"
+  year: 2026
+  url: "https://openreview.net/forum?id=bJi84wx0rb"

@@ -1,13 +1,27 @@
+"""CLUE image regressor and the kernel used to correlate queries with observations.
+
+In the paper's notation (Section 3), the network outputs the amortised
+query-wise posterior q(f*) = N(f_hat, tau^2). The two variants are:
+
+* ``fixed_noise`` (CLUE): outputs ``(mu, var_f)``; observation noise is a
+  learned global scalar.
+* ``variable_noise`` (CLUE-H): also outputs a Gaussian over the log noise
+  standard deviation, ``(mu_logsigma, var_logsigma)``.
+
+The kernel weights a_i(x*) are computed by :func:`rbf_rho_features` on the
+(L2-normalised) projector features returned by ``forward(..., return_features=True)``.
+"""
+
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .backbones import build_backbone
+from .backbones import ImageNetInputNormalization, build_backbone
 
 
-class ResNetCLUE(nn.Module):
+class ResNetCLUE(ImageNetInputNormalization, nn.Module):
     """
     CLUE image regressor with a configurable image backbone.
 
@@ -20,6 +34,12 @@ class ResNetCLUE(nn.Module):
     variable_noise:
         forward(x) -> mu_f, var_f, mu_logsigma, var_logsigma
         forward(x, return_features=True) -> mu_f, var_f, mu_logsigma, var_logsigma, feat
+
+    Architecture: ``encoder -> projector (Linear, ReLU) -> shared_head (Linear, ReLU) -> out``.
+    ``feat`` is the projector output, L2-normalised when ``l2_normalize_features``
+    is true; it is the kernel input. The input is an image batch in [0, 1];
+    ImageNet normalisation happens inside. The name is historical: any backbone
+    from :func:`~clue_utkface.models.backbones.build_backbone` can be used.
     """
 
     def __init__(
@@ -59,13 +79,7 @@ class ResNetCLUE(nn.Module):
         self.softplus = nn.Softplus()
 
         # Keep normalization inside the model so anchor sampling can stay in [0, 1].
-        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
-        self.register_buffer("pixel_mean", mean, persistent=False)
-        self.register_buffer("pixel_std", std, persistent=False)
-
-    def _normalize(self, x: torch.Tensor) -> torch.Tensor:
-        return (x - self.pixel_mean) / self.pixel_std
+        self._register_imagenet_normalization()
 
     def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         x = self._normalize(x)
@@ -98,12 +112,25 @@ class ResNetCLUE(nn.Module):
 
 @torch.no_grad()
 def sample_anchor_images(x: torch.Tensor, severity: float = 0.10) -> torch.Tensor:
+    """Draw query ("anchor") images x* by perturbing ``x`` with Gaussian pixel noise.
+
+    The noise has standard deviation ``severity`` (sigma_data in the paper), and
+    the result is clamped to [0, 1]. No gradients flow through the sampler.
+    """
     noise = torch.randn_like(x) * severity
     return torch.clamp(x + noise, 0.0, 1.0)
 
 
 def rbf_rho_features(feat_q: torch.Tensor, feat_x: torch.Tensor, ell: float) -> torch.Tensor:
+    """RBF kernel weights ``exp(-||feat_q - feat_x||^2 / (2 ell^2))``, of shape ``[Q, N]``.
+
+    These are the correlation coefficients a_i(x*) between each query and each
+    observation in the paper's notation.
+    """
     if ell <= 0:
         raise ValueError("ell must be > 0")
     d2 = torch.cdist(feat_q, feat_x, p=2.0).pow(2)
     return torch.exp(-0.5 * d2 / (ell ** 2))
+
+
+__all__ = ["ResNetCLUE", "rbf_rho_features", "sample_anchor_images"]

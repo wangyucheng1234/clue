@@ -1,4 +1,25 @@
 #!/usr/bin/env python3
+"""Evaluate a trained UTKFace checkpoint (any method) on a held-out split.
+
+The method is read from the checkpoint configuration. The evaluator rebuilds
+the network and the training-split target scaler, and reads the same split
+manifest as training: by default the ``split_manifest.json`` next to the
+checkpoint. It reports, in years:
+
+* accuracy: RMSE and MAE of the predictive mean;
+* probabilistic metrics: NLL of the method's own predictive distribution
+  (Gaussian for CLUE / CLUE-H, Student-t for EDR / EDR-ELBO, and a Gaussian
+  mixture over stochastic passes for MC Dropout / MFVI-BNN), CRPS, ECE, and
+  empirical coverage and width of central intervals at 50/80/90/95%;
+* uncertainty summaries: mean epistemic / aleatoric / predictive variance;
+* timing: training time from ``history.json`` and evaluation wall-clock times.
+
+With ``--input-noise-std-grid``, the split is evaluated once per level of
+deterministic Gaussian pixel noise, and deltas to the noise-free row are added.
+
+Metric definitions are in :mod:`clue_utkface.metrics`; predictive distributions
+are in :mod:`clue_utkface.prediction`.
+"""
 from __future__ import annotations
 
 import argparse
@@ -12,473 +33,104 @@ from typing import Dict, List, Tuple
 import numpy as np
 import torch
 from torch import nn
-from torch.distributions import Normal, StudentT
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
+from clue_utkface.checkpoints import build_scaler, default_device, load_model
 from clue_utkface.data import (
-    PackedUTKFaceAgeDataset,
     StandardScaler1D,
-    UTKFaceAgeDataset,
-    build_split_manifest,
-    load_split_manifest,
-    make_train_val_split,
-    make_utkface_transforms,
+    build_eval_loader,
+    find_default_split_manifest,
+    resolve_eval_split,
 )
-from clue_utkface.models import BackboneBBBRegressor, BackboneGaussianRegressor, ResNetCLUE, ResNetDER
+from clue_utkface.metrics import gaussian_nll, regression_metrics, uncertainty_metrics
+from clue_utkface.prediction import (
+    predict_der,
+    predict_fixed_noise,
+    predict_sampled_gaussian,
+    predict_variable_noise,
+)
+from clue_utkface.utils import normalize_baseline_method, save_json
 
 
-CALIBRATION_LEVELS: Tuple[float, ...] = (0.50, 0.80, 0.90, 0.95)
-
-_METHOD_ALIASES = {
-    "bayes_by_backprop": "bbb",
-    "bayes-by-backprop": "bbb",
-    "mcdropout": "mc_dropout",
-    "mc-dropout": "mc_dropout",
-}
-
-
-class DeterministicGaussianNoiseDataset(Dataset):
-    def __init__(self, base_dataset: Dataset, std: float, seed: int) -> None:
-        self.base_dataset = base_dataset
-        self.std = float(std)
-        self.seed = int(seed)
-        if self.std < 0.0:
-            raise ValueError("input noise std must be non-negative.")
-
-    def __len__(self) -> int:
-        return len(self.base_dataset)
-
-    def __getitem__(self, idx: int):
-        image, target = self.base_dataset[idx]
-        if self.std <= 0.0:
-            return image, target
-
-        generator = torch.Generator()
-        generator.manual_seed(self.seed + int(idx))
-        noise = torch.randn(image.shape, generator=generator, dtype=image.dtype)
-        image = torch.clamp(image + self.std * noise, 0.0, 1.0)
-        return image, target
+def parse_args() -> argparse.Namespace:
+    """Command-line options; unset data and loader options fall back to the checkpoint config."""
+    parser = argparse.ArgumentParser(description="Evaluate a saved UTKFace checkpoint on a held-out split")
+    parser.add_argument("--checkpoint", type=str, required=True)
+    parser.add_argument("--split", type=str, default="test", choices=["train", "val", "test"])
+    parser.add_argument("--split-manifest", type=str, default=None)
+    parser.add_argument("--data-root", type=str, default=None)
+    parser.add_argument("--packed-data", type=str, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--device", type=str, default=default_device())
+    parser.add_argument("--output", type=str, default=None)
+    parser.add_argument("--predictions-csv", type=str, default=None)
+    parser.add_argument("--noise-summary-csv", type=str, default=None)
+    parser.add_argument("--predictive-samples", type=int, default=None)
+    parser.add_argument("--mc-metrics-samples", type=int, default=256)
+    parser.add_argument("--input-noise-std", type=float, default=0.0)
+    parser.add_argument("--input-noise-std-grid", type=float, nargs="+", default=None)
+    parser.add_argument("--input-noise-seed", type=int, default=0)
+    return parser.parse_args()
 
 
-def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
-    y_true = y_true.reshape(-1)
-    y_pred = y_pred.reshape(-1)
-    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
-    mae = float(np.mean(np.abs(y_true - y_pred)))
-    return {"rmse": rmse, "mae": mae}
+def resolve_input_noise_stds(args: argparse.Namespace) -> List[float]:
+    """Input-noise standard deviations to evaluate: ``--input-noise-std-grid`` or the single ``--input-noise-std``."""
+    noise_stds = list(args.input_noise_std_grid) if args.input_noise_std_grid else [float(args.input_noise_std)]
+    if not noise_stds:
+        return [0.0]
+    for value in noise_stds:
+        if value < 0.0:
+            raise ValueError("Input noise std values must be non-negative.")
+    return [float(value) for value in noise_stds]
 
 
-def gaussian_nll(y_true: np.ndarray, y_mean: np.ndarray, y_var: np.ndarray) -> float:
-    y_true = y_true.reshape(-1)
-    y_mean = y_mean.reshape(-1)
-    y_var = np.maximum(y_var.reshape(-1), 1e-8)
-    return float(np.mean(0.5 * np.log(2.0 * math.pi * y_var) + 0.5 * (y_true - y_mean) ** 2 / y_var))
-
-
-def normalize_baseline_method(method: str) -> str:
-    key = method.strip().lower()
-    return _METHOD_ALIASES.get(key, key)
-
-
-def gaussian_mixture_nll(
-    y_true: np.ndarray,
-    component_means: np.ndarray,
-    component_vars: np.ndarray,
-) -> float:
-    y_true = y_true.reshape(-1)
-    component_means = component_means.reshape(component_means.shape[0], -1)
-    component_vars = np.maximum(component_vars.reshape(component_vars.shape[0], -1), 1e-8)
-
-    log_probs = -0.5 * (
-        np.log(2.0 * math.pi * component_vars)
-        + (y_true[None, :] - component_means) ** 2 / component_vars
-    )
-    max_log_prob = np.max(log_probs, axis=0, keepdims=True)
-    log_mean_prob = max_log_prob + np.log(np.mean(np.exp(log_probs - max_log_prob), axis=0, keepdims=True))
-    return float(-np.mean(log_mean_prob))
-
-
-def summarize_sampled_gaussian_predictions(
-    mean_samples_norm: np.ndarray,
-    var_samples_norm: np.ndarray,
-    y_norm: np.ndarray,
-    scaler: StandardScaler1D,
-) -> Dict[str, object]:
-    mean_samples_norm = mean_samples_norm.reshape(mean_samples_norm.shape[0], -1)
-    var_samples_norm = np.maximum(var_samples_norm.reshape(var_samples_norm.shape[0], -1), 1e-8)
-    y_norm = y_norm.reshape(-1)
-
-    mean_norm = mean_samples_norm.mean(axis=0)
-    epi_var_norm = mean_samples_norm.var(axis=0)
-    ale_var_norm = var_samples_norm.mean(axis=0)
-    pred_var_norm = epi_var_norm + ale_var_norm
-
-    y_pred = scaler.inverse_transform(mean_norm.reshape(-1, 1))
-    y_true = scaler.inverse_transform(y_norm.reshape(-1, 1))
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm.reshape(-1, 1) * (target_std ** 2)
-    ale_var = ale_var_norm.reshape(-1, 1) * (target_std ** 2)
-    pred_var = pred_var_norm.reshape(-1, 1) * (target_std ** 2)
-
-    component_means = scaler.inverse_transform(mean_samples_norm.reshape(-1, 1)).reshape(mean_samples_norm.shape[0], -1)
-    component_vars = var_samples_norm * (target_std ** 2)
-    nll = gaussian_mixture_nll(y_true.reshape(-1), component_means, component_vars)
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "nll": nll,
-    }
-
-
-def gaussian_crps(y_true: np.ndarray, y_mean: np.ndarray, y_var: np.ndarray) -> float:
-    y_true_t = torch.as_tensor(y_true, dtype=torch.float32).view(-1)
-    y_mean_t = torch.as_tensor(y_mean, dtype=torch.float32).view(-1)
-    sigma_t = torch.sqrt(torch.clamp(torch.as_tensor(y_var, dtype=torch.float32).view(-1), min=1e-8))
-    z = (y_true_t - y_mean_t) / sigma_t
-    pdf = torch.exp(-0.5 * z.square()) / math.sqrt(2.0 * math.pi)
-    cdf = 0.5 * (1.0 + torch.erf(z / math.sqrt(2.0)))
-    crps = sigma_t * (z * (2.0 * cdf - 1.0) + 2.0 * pdf - 1.0 / math.sqrt(math.pi))
-    return float(crps.mean().item())
-
-
-def normal_interval_metrics(
-    y_true: np.ndarray,
-    y_mean: np.ndarray,
-    y_var: np.ndarray,
-    coverages: Tuple[float, ...] = CALIBRATION_LEVELS,
-) -> Dict[str, object]:
-    y_true_t = torch.as_tensor(y_true, dtype=torch.float32).view(-1)
-    loc_t = torch.as_tensor(y_mean, dtype=torch.float32).view(-1)
-    scale_t = torch.sqrt(torch.clamp(torch.as_tensor(y_var, dtype=torch.float32).view(-1), min=1e-8))
-    dist = Normal(loc=loc_t, scale=scale_t)
-
-    result: Dict[str, object] = {
-        "uncertainty_metric_method": "exact_gaussian",
-        "mc_metric_samples": 0,
-        "calibration_levels": [float(coverage) for coverage in coverages],
-    }
-    gaps: List[float] = []
-    for coverage in coverages:
-        alpha = 0.5 * (1.0 - coverage)
-        lower = dist.icdf(torch.full_like(loc_t, alpha))
-        upper = dist.icdf(torch.full_like(loc_t, 1.0 - alpha))
-        empirical = float(((y_true_t >= lower) & (y_true_t <= upper)).float().mean().item())
-        width = float((upper - lower).mean().item())
-        pct = int(round(coverage * 100))
-        result[f"coverage_{pct}"] = empirical
-        result[f"interval_width_{pct}"] = width
-        gaps.append(abs(empirical - coverage))
-
-    interval_ece = float(np.mean(gaps))
-    result["ece"] = interval_ece
-    result["interval_ece"] = interval_ece
-    return result
-
-
-def build_predictive_distribution(
-    pred: Dict[str, object],
-) -> Tuple[Normal | StudentT, str]:
-    loc_t = torch.as_tensor(pred["y_pred"], dtype=torch.float32).view(-1)
-    if "student_df" in pred and "student_scale" in pred:
-        df_t = torch.as_tensor(pred["student_df"], dtype=torch.float32).view(-1)
-        scale_t = torch.clamp(torch.as_tensor(pred["student_scale"], dtype=torch.float32).view(-1), min=1e-8)
-        return StudentT(df_t, loc=loc_t, scale=scale_t), "monte_carlo_student_t"
-
-    scale_t = torch.sqrt(torch.clamp(torch.as_tensor(pred["predictive_var"], dtype=torch.float32).view(-1), min=1e-8))
-    return Normal(loc=loc_t, scale=scale_t), "monte_carlo_gaussian"
-
-
-def sample_interval_and_crps_metrics(
-    pred: Dict[str, object],
-    num_samples: int,
-    coverages: Tuple[float, ...] = CALIBRATION_LEVELS,
-) -> Dict[str, object]:
-    if num_samples <= 0:
-        raise ValueError("num_samples must be positive for sample-based uncertainty metrics.")
-
-    y_true_t = torch.as_tensor(pred["y_true"], dtype=torch.float32).view(-1)
-    dist, method = build_predictive_distribution(pred)
-    samples_a = dist.sample((num_samples,))
-    samples_b = dist.sample((num_samples,))
-    if samples_a.ndim == 3 and samples_a.shape[-1] == 1:
-        samples_a = samples_a.squeeze(-1)
-        samples_b = samples_b.squeeze(-1)
-
-    abs_err = (samples_a - y_true_t.unsqueeze(0)).abs().mean(dim=0)
-    abs_pair = (samples_a - samples_b).abs().mean(dim=0)
-
-    result: Dict[str, object] = {
-        "crps": float((abs_err - 0.5 * abs_pair).mean().item()),
-        "uncertainty_metric_method": method,
-        "mc_metric_samples": int(num_samples),
-        "calibration_levels": [float(coverage) for coverage in coverages],
-    }
-    gaps: List[float] = []
-    for coverage in coverages:
-        alpha = 0.5 * (1.0 - coverage)
-        lower = torch.quantile(samples_a, alpha, dim=0)
-        upper = torch.quantile(samples_a, 1.0 - alpha, dim=0)
-        empirical = float(((y_true_t >= lower) & (y_true_t <= upper)).float().mean().item())
-        width = float((upper - lower).mean().item())
-        pct = int(round(coverage * 100))
-        result[f"coverage_{pct}"] = empirical
-        result[f"interval_width_{pct}"] = width
-        gaps.append(abs(empirical - coverage))
-
-    interval_ece = float(np.mean(gaps))
-    result["ece"] = interval_ece
-    result["interval_ece"] = interval_ece
-    return result
-
-
-def uncertainty_metrics(
-    pred: Dict[str, object],
-    mc_metric_samples: int,
-    coverages: Tuple[float, ...] = CALIBRATION_LEVELS,
-) -> Dict[str, object]:
-    result: Dict[str, object] = {}
-    for prefix, key in (
-        ("epistemic", "epistemic_var"),
-        ("aleatoric", "aleatoric_var"),
-        ("predictive", "predictive_var"),
-    ):
-        var = np.maximum(np.asarray(pred[key]).reshape(-1), 1e-8)
-        std = np.sqrt(var)
-        result[f"{prefix}_var_mean"] = float(np.mean(var))
-        result[f"{prefix}_var_median"] = float(np.median(var))
-        result[f"{prefix}_std_mean"] = float(np.mean(std))
-        result[f"{prefix}_std_median"] = float(np.median(std))
-
-    if "student_df" in pred and "student_scale" in pred:
-        result.update(sample_interval_and_crps_metrics(pred, num_samples=mc_metric_samples, coverages=coverages))
-        return result
-
-    result["crps"] = gaussian_crps(pred["y_true"], pred["y_pred"], pred["predictive_var"])
-    result.update(normal_interval_metrics(pred["y_true"], pred["y_pred"], pred["predictive_var"], coverages=coverages))
-    return result
-
-
-@torch.no_grad()
-def predict_fixed_noise(
+def evaluate_predictions(
     model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    sigma_obs: float,
-    device: str,
-) -> Dict[str, object]:
-    model.eval()
-    mu_all, epi_all, y_all = [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu, var_f = model(xb)
-        mu_all.append(mu.cpu().numpy())
-        epi_all.append(var_f.cpu().numpy())
-        y_all.append(yb.numpy())
-
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    epi_var_norm = np.concatenate(epi_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm * (target_std ** 2)
-    ale_var = np.full_like(epi_var, fill_value=(sigma_obs * target_std) ** 2)
-    pred_var = epi_var + ale_var
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "predictive_distribution": "gaussian",
-    }
-
-
-@torch.no_grad()
-def predict_variable_noise(
-    model: nn.Module,
+    config: Dict[str, object],
     loader: DataLoader,
     scaler: StandardScaler1D,
     device: str,
-) -> Dict[str, object]:
-    model.eval()
-    mu_all, epi_all, logn_all, vlogn_all, y_all = [], [], [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu_f, var_f, mu_logsigma, var_logsigma = model(xb)
-        mu_all.append(mu_f.cpu().numpy())
-        epi_all.append(var_f.cpu().numpy())
-        logn_all.append(mu_logsigma.cpu().numpy())
-        vlogn_all.append(var_logsigma.cpu().numpy())
-        y_all.append(yb.numpy())
+    predictive_samples: int | None,
+) -> Tuple[Dict[str, object], float, str]:
+    """Run the method-specific predictor; return ``(pred, nll, run_type)``.
 
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    epi_var_norm = np.concatenate(epi_all, axis=0).reshape(-1, 1)
-    mu_logsigma = np.concatenate(logn_all, axis=0).reshape(-1, 1)
-    var_logsigma = np.concatenate(vlogn_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm * (target_std ** 2)
-    ale_var_norm = np.exp(2.0 * mu_logsigma + 2.0 * var_logsigma)
-    ale_var = ale_var_norm * (target_std ** 2)
-    pred_var = epi_var + ale_var
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "mu_logsigma": mu_logsigma,
-        "var_logsigma": var_logsigma,
-        "predictive_distribution": "gaussian",
-    }
-
-
-@torch.no_grad()
-def predict_der(
-    model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    device: str,
-) -> Dict[str, object]:
-    model.eval()
-    mu_all, v_all, a_all, b_all, y_all = [], [], [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu, v, alpha, beta = model(xb)
-        mu_all.append(mu.cpu().numpy())
-        v_all.append(v.cpu().numpy())
-        a_all.append(alpha.cpu().numpy())
-        b_all.append(beta.cpu().numpy())
-        y_all.append(yb.numpy())
-
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    v = np.concatenate(v_all, axis=0).reshape(-1, 1)
-    alpha = np.concatenate(a_all, axis=0).reshape(-1, 1)
-    beta = np.concatenate(b_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    ale_var_norm = beta / np.maximum(alpha - 1.0, 1e-6)
-    epi_var_norm = beta / np.maximum(v * (alpha - 1.0), 1e-6)
-    pred_var_norm = beta * (1.0 + v) / np.maximum(v * (alpha - 1.0), 1e-6)
-
-    ale_var = ale_var_norm * (target_std ** 2)
-    epi_var = epi_var_norm * (target_std ** 2)
-    pred_var = pred_var_norm * (target_std ** 2)
-
-    df = np.maximum(2.0 * alpha, 1e-6)
-    scale_sq = beta * (1.0 + v) / np.maximum(v * alpha, 1e-6)
-    scale = np.sqrt(np.maximum(scale_sq, 1e-8))
-    scale_orig = scale * target_std
-
-    y_true_t = torch.as_tensor(y_true, dtype=torch.float32).view(-1, 1)
-    df_t = torch.as_tensor(df, dtype=torch.float32)
-    loc_t = torch.as_tensor(y_pred, dtype=torch.float32)
-    scale_t = torch.as_tensor(scale_orig, dtype=torch.float32)
-    dist = StudentT(df_t, loc=loc_t, scale=scale_t)
-    nll = float(-dist.log_prob(y_true_t).mean().item())
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "student_df": df,
-        "student_scale": scale_orig,
-        "nll": nll,
-        "predictive_distribution": "student_t",
-    }
-
-
-@torch.no_grad()
-def predict_sampled_gaussian(
-    model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    device: str,
-    num_samples: int,
-    use_mc_dropout: bool,
-) -> Dict[str, object]:
-    if num_samples <= 0:
-        raise ValueError("num_samples must be positive for sampled Gaussian baselines.")
-
-    model.eval()
-    if use_mc_dropout and hasattr(model, "set_mc_dropout"):
-        model.set_mc_dropout(True)
-
-    y_true_all, y_pred_all = [], []
-    epi_all, ale_all, pred_all = [], [], []
-    total_nll = 0.0
-    total_examples = 0
-
-    try:
-        for xb, yb in loader:
-            xb = xb.to(device, non_blocking=True)
-            mean_samples = []
-            var_samples = []
-            for _ in range(num_samples):
-                if use_mc_dropout:
-                    mean, var = model(xb)
-                else:
-                    mean, var = model(xb, sample=True)
-                mean_samples.append(mean.cpu().numpy())
-                var_samples.append(var.cpu().numpy())
-
-            batch_pred = summarize_sampled_gaussian_predictions(
-                mean_samples_norm=np.stack(mean_samples, axis=0),
-                var_samples_norm=np.stack(var_samples, axis=0),
-                y_norm=yb.numpy(),
-                scaler=scaler,
+    CLUE and CLUE-H are scored with a Gaussian NLL; EDR / EDR-ELBO use the
+    Student-t predictive and MC Dropout / MFVI-BNN the Gaussian mixture over
+    ``predictive_samples`` stochastic passes (default: the training ``eval_samples``).
+    """
+    if "variant" in config:
+        if config["variant"] == "fixed_noise":
+            pred = predict_fixed_noise(
+                model,
+                loader,
+                scaler,
+                sigma_obs=float(config.get("sigma_obs", 0.15)),
+                device=device,
             )
+        else:
+            pred = predict_variable_noise(model, loader, scaler, device)
+        nll = gaussian_nll(pred["y_true"], pred["y_pred"], pred["predictive_var"])
+        return pred, nll, f"clue_{config['variant']}"
 
-            batch_size = len(yb)
-            y_true_all.append(batch_pred["y_true"])
-            y_pred_all.append(batch_pred["y_pred"])
-            epi_all.append(batch_pred["epistemic_var"])
-            ale_all.append(batch_pred["aleatoric_var"])
-            pred_all.append(batch_pred["predictive_var"])
-            total_nll += float(batch_pred["nll"]) * batch_size
-            total_examples += batch_size
-    finally:
-        if use_mc_dropout and hasattr(model, "set_mc_dropout"):
-            model.set_mc_dropout(False)
-
-    return {
-        "y_true": np.concatenate(y_true_all, axis=0),
-        "y_pred": np.concatenate(y_pred_all, axis=0),
-        "epistemic_var": np.concatenate(epi_all, axis=0),
-        "aleatoric_var": np.concatenate(ale_all, axis=0),
-        "predictive_var": np.concatenate(pred_all, axis=0),
-        "nll": float(total_nll / max(1, total_examples)),
-        "predictive_distribution": "gaussian",
-        "predictive_samples": int(num_samples),
-    }
-
-
-def save_json(path: str, obj: Dict[str, object]) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
+    method = normalize_baseline_method(str(config["method"]))
+    if method in {"der", "der_elbo"}:
+        pred = predict_der(model, loader, scaler, device)
+    else:
+        num_samples = int(predictive_samples or config.get("eval_samples", 30))
+        pred = predict_sampled_gaussian(
+            model=model,
+            loader=loader,
+            scaler=scaler,
+            device=device,
+            num_samples=num_samples,
+            use_mc_dropout=method == "mc_dropout",
+        )
+    return pred, float(pred["nll"]), method
 
 
 def save_predictions_csv(path: str, pred: Dict[str, object]) -> None:
+    """Write per-image predictions (years; variances in years^2) to a CSV file."""
     rows = len(pred["y_true"])
     fieldnames = [
         "y_true",
@@ -512,213 +164,8 @@ def save_predictions_csv(path: str, pred: Dict[str, object]) -> None:
             writer.writerow(row)
 
 
-def default_device() -> str:
-    return "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Evaluate a saved UTKFace checkpoint on a held-out split")
-    parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--split", type=str, default="test", choices=["train", "val", "test"])
-    parser.add_argument("--split-manifest", type=str, default=None)
-    parser.add_argument("--data-root", type=str, default=None)
-    parser.add_argument("--packed-data", type=str, default=None)
-    parser.add_argument("--batch-size", type=int, default=None)
-    parser.add_argument("--num-workers", type=int, default=None)
-    parser.add_argument("--device", type=str, default=default_device())
-    parser.add_argument("--output", type=str, default=None)
-    parser.add_argument("--predictions-csv", type=str, default=None)
-    parser.add_argument("--noise-summary-csv", type=str, default=None)
-    parser.add_argument("--predictive-samples", type=int, default=None)
-    parser.add_argument("--mc-metrics-samples", type=int, default=256)
-    parser.add_argument("--input-noise-std", type=float, default=0.0)
-    parser.add_argument("--input-noise-std-grid", type=float, nargs="+", default=None)
-    parser.add_argument("--input-noise-seed", type=int, default=0)
-    return parser.parse_args()
-
-
-def find_default_split_manifest(checkpoint_path: str) -> str | None:
-    candidate = os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), "split_manifest.json")
-    return candidate if os.path.exists(candidate) else None
-
-
-def resolve_eval_split(
-    data_root: str,
-    config: Dict[str, object],
-    split_name: str,
-    split_manifest_path: str | None,
-) -> Tuple[List[str], Dict[str, object]]:
-    if split_manifest_path:
-        manifest = load_split_manifest(split_manifest_path, root=data_root)
-        split_key = f"{split_name}_files"
-        files = list(manifest.get(split_key, []))
-        if not files:
-            raise ValueError(f"Split '{split_name}' is empty in manifest: {split_manifest_path}")
-        return files, manifest
-
-    if split_name == "test":
-        raise ValueError("A split manifest is required to evaluate the held-out test split.")
-
-    split_seed = int(config.get("split_seed", config.get("seed", 0)))
-    val_ratio = float(config.get("val_ratio", 0.1))
-    train_files, val_files = make_train_val_split(
-        data_root,
-        val_ratio=val_ratio,
-        seed=split_seed,
-    )
-    manifest = build_split_manifest(
-        data_root,
-        train_files,
-        val_files,
-        [],
-        split_seed=split_seed,
-        val_ratio=val_ratio,
-        test_ratio=0.0,
-        source="reconstructed_for_eval",
-    )
-    files = train_files if split_name == "train" else val_files
-    return files, manifest
-
-
-def build_scaler(mean: float, std: float) -> StandardScaler1D:
-    scaler = StandardScaler1D()
-    scaler.mean_ = float(mean)
-    scaler.std_ = float(std)
-    return scaler
-
-
-def build_loader(
-    data_root: str,
-    packed_data: str | None,
-    files: List[str],
-    scaler: StandardScaler1D,
-    img_size: int,
-    batch_size: int,
-    num_workers: int,
-    input_noise_std: float = 0.0,
-    input_noise_seed: int = 0,
-) -> Tuple[Dataset, DataLoader]:
-    _, eval_tf = make_utkface_transforms(img_size=img_size)
-    dataset_cls = PackedUTKFaceAgeDataset if packed_data else UTKFaceAgeDataset
-    dataset_source = packed_data if packed_data else data_root
-    dataset = dataset_cls(dataset_source, transform=eval_tf, file_list=files, target_scaler=scaler)
-    if input_noise_std > 0.0:
-        dataset = DeterministicGaussianNoiseDataset(
-            dataset,
-            std=input_noise_std,
-            seed=input_noise_seed,
-        )
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=True,
-    )
-    return dataset, loader
-
-
-def load_model(
-    checkpoint: Dict[str, object],
-    device: str,
-) -> Tuple[nn.Module, Dict[str, object]]:
-    config = dict(checkpoint["config"])
-
-    if "variant" in config:
-        model = ResNetCLUE(
-            variant=str(config["variant"]),
-            architecture=str(config["architecture"]),
-            pretrained=bool(config.get("pretrained", True)),
-            hidden_dim=int(config.get("hidden_dim", 256)),
-            proj_dim=int(config.get("proj_dim", 256)),
-            dropout=float(config.get("dropout", 0.0)),
-            l2_normalize_features=True,
-        )
-    elif "method" in config:
-        method = normalize_baseline_method(str(config["method"]))
-        config["method"] = method
-        if method in {"der", "der_elbo"}:
-            model = ResNetDER(
-                architecture=str(config["architecture"]),
-                pretrained=bool(config.get("pretrained", True)),
-                hidden_dim=int(config.get("hidden_dim", 256)),
-                dropout=float(config.get("dropout", 0.1)),
-            )
-        elif method == "mc_dropout":
-            model = BackboneGaussianRegressor(
-                architecture=str(config["architecture"]),
-                pretrained=bool(config.get("pretrained", True)),
-                hidden_dim=int(config.get("hidden_dim", 256)),
-                dropout=float(config.get("dropout", 0.1)),
-            )
-        elif method == "bbb":
-            model = BackboneBBBRegressor(
-                architecture=str(config["architecture"]),
-                pretrained=bool(config.get("pretrained", True)),
-                hidden_dim=int(config.get("hidden_dim", 256)),
-                prior_std=float(config.get("bbb_prior_std", 1.0)),
-                init_rho=float(config.get("bbb_init_rho", -5.0)),
-            )
-        else:
-            raise ValueError(f"Unsupported baseline method in checkpoint config: {method}")
-    else:
-        raise ValueError("Checkpoint config does not look like a CLUE or supported baseline run.")
-
-    model.load_state_dict(checkpoint["model_state"])
-    model.to(device)
-    model.eval()
-    return model, config
-
-
-def resolve_input_noise_stds(args: argparse.Namespace) -> List[float]:
-    noise_stds = list(args.input_noise_std_grid) if args.input_noise_std_grid else [float(args.input_noise_std)]
-    if not noise_stds:
-        return [0.0]
-    for value in noise_stds:
-        if value < 0.0:
-            raise ValueError("Input noise std values must be non-negative.")
-    return [float(value) for value in noise_stds]
-
-
-def evaluate_predictions(
-    model: nn.Module,
-    config: Dict[str, object],
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    device: str,
-    predictive_samples: int | None,
-) -> Tuple[Dict[str, object], float, str]:
-    if "variant" in config:
-        if config["variant"] == "fixed_noise":
-            pred = predict_fixed_noise(
-                model,
-                loader,
-                scaler,
-                sigma_obs=float(config.get("sigma_obs", 0.15)),
-                device=device,
-            )
-        else:
-            pred = predict_variable_noise(model, loader, scaler, device)
-        nll = gaussian_nll(pred["y_true"], pred["y_pred"], pred["predictive_var"])
-        return pred, nll, f"clue_{config['variant']}"
-
-    method = normalize_baseline_method(str(config["method"]))
-    if method in {"der", "der_elbo"}:
-        pred = predict_der(model, loader, scaler, device)
-    else:
-        num_samples = int(predictive_samples or config.get("eval_samples", 30))
-        pred = predict_sampled_gaussian(
-            model=model,
-            loader=loader,
-            scaler=scaler,
-            device=device,
-            num_samples=num_samples,
-            use_mc_dropout=method == "mc_dropout",
-        )
-    return pred, float(pred["nll"]), method
-
-
 def save_results_csv(path: str, rows: List[Dict[str, object]]) -> None:
+    """Write one row per input-noise setting; columns are the union of all keys, in first-seen order."""
     if not rows:
         raise ValueError("Expected at least one row to write.")
 
@@ -736,6 +183,7 @@ def save_results_csv(path: str, rows: List[Dict[str, object]]) -> None:
 
 
 def finite_float(value: object) -> float | None:
+    """``float(value)`` if it is a finite number, otherwise ``None``."""
     try:
         out = float(value)
     except (TypeError, ValueError):
@@ -746,6 +194,7 @@ def finite_float(value: object) -> float | None:
 
 
 def summarize_training_time(checkpoint_path: str, checkpoint: Dict[str, object]) -> Dict[str, object]:
+    """Training-time statistics from the checkpoint and the ``history.json`` next to it."""
     summary: Dict[str, object] = {}
     metrics = checkpoint.get("metrics")
     if isinstance(metrics, dict):
@@ -801,6 +250,7 @@ def summarize_training_time(checkpoint_path: str, checkpoint: Dict[str, object])
 
 
 def add_noise_baseline_deltas(results: List[Dict[str, object]]) -> List[Dict[str, object]]:
+    """Add differences (and ratios) relative to the noise-free row, or the first row if none is noise-free."""
     if not results:
         return results
 
@@ -825,6 +275,7 @@ def add_noise_baseline_deltas(results: List[Dict[str, object]]) -> List[Dict[str
 
 
 def main() -> None:
+    """Evaluate one checkpoint at each requested input-noise level and write the requested outputs."""
     args = parse_args()
     noise_stds = resolve_input_noise_stds(args)
     if len(noise_stds) > 1 and args.predictions_csv:
@@ -857,7 +308,7 @@ def main() -> None:
 
     for noise_std in noise_stds:
         run_start = time.perf_counter()
-        dataset, loader = build_loader(
+        dataset, loader = build_eval_loader(
             data_root=str(data_root),
             packed_data=str(packed_data) if packed_data else None,
             files=files,
@@ -960,6 +411,7 @@ def main() -> None:
         print(f"noise summary written to: {args.noise_summary_csv}")
     if args.predictions_csv:
         print(f"predictions written to: {args.predictions_csv}")
+
 
 
 if __name__ == "__main__":

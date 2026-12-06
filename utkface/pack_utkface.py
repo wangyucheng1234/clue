@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+"""Pack the UTKFace images into a single SQLite file for faster data loading.
+
+Reading ~24k small JPEG files is slow on network filesystems. This script
+stores the raw (still encoded) image bytes and the age label of every valid
+UTKFace file in one SQLite database. ``train_clue.py``, ``train_baseline.py``,
+``eval_checkpoint.py`` and ``fair_prediction_timing.py`` read it with
+``--packed-data``. Images are decoded exactly as from disk, and splits still
+refer to the original filenames.
+
+Schema: ``metadata(key, value)`` and ``samples(filename, age, image)``.
+
+This script deliberately avoids importing PyTorch, so ``parse_age`` is
+duplicated from ``UTKFaceAgeDataset._parse_age`` in
+:mod:`clue_utkface.data.utkface`.
+"""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +27,7 @@ IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
 
 def parse_age(fname: str) -> int | None:
+    """Age from a UTKFace filename ``[age]_[gender]_[race]_[date&time].jpg``, or ``None`` if malformed."""
     try:
         return int(os.path.basename(fname).split("_")[0])
     except Exception:
@@ -19,6 +35,7 @@ def parse_age(fname: str) -> int | None:
 
 
 def list_valid_utkface_files(root: str) -> list[str]:
+    """Sorted image filenames in ``root`` that carry a parseable age."""
     return [
         f for f in sorted(os.listdir(root))
         if f.lower().endswith(IMG_EXTS) and parse_age(f) is not None
@@ -26,6 +43,11 @@ def list_valid_utkface_files(root: str) -> list[str]:
 
 
 def pack_utkface(data_root: str, output: str, overwrite: bool = False) -> None:
+    """Write all valid images under ``data_root`` to the SQLite file ``output``.
+
+    The database is built in ``<output>.tmp`` and moved into place only on
+    success, so an interrupted run never leaves a partial cache.
+    """
     root = Path(data_root)
     output_path = Path(output)
     if output_path.exists() and not overwrite:

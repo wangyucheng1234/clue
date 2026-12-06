@@ -1,8 +1,15 @@
+"""Image encoders shared by all methods, and in-model ImageNet normalisation.
+
+The paper uses an ImageNet-pretrained ResNet-18 (``resnet18``) for every method
+(Appendix E.5.1). The small CNNs and VGG encoders are optional alternatives.
+"""
+
 from __future__ import annotations
 
 import warnings
 from typing import Tuple
 
+import torch
 from torch import nn
 from torchvision.models import (
     ResNet18_Weights,
@@ -34,8 +41,31 @@ _ARCHITECTURE_ALIASES = {
     "vgg": "vgg11",
 }
 
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
+class ImageNetInputNormalization:
+    """Mixin for models that receive images in [0, 1] and normalise them internally.
+
+    Keeping the normalisation inside the model lets callers (including the
+    CLUE query sampler) work with unnormalised images. The statistics are
+    registered as non-persistent buffers, so they are not stored in checkpoints.
+    """
+
+    def _register_imagenet_normalization(self) -> None:
+        mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+        self.register_buffer("pixel_mean", mean, persistent=False)
+        self.register_buffer("pixel_std", std, persistent=False)
+
+    def _normalize(self, x: torch.Tensor) -> torch.Tensor:
+        return (x - self.pixel_mean) / self.pixel_std
+
 
 class SmallCNNEncoder(nn.Module):
+    """Conv-BN-ReLU-MaxPool blocks followed by global average pooling."""
+
     def __init__(self, channels: Tuple[int, ...]) -> None:
         super().__init__()
         layers = []
@@ -60,11 +90,18 @@ class SmallCNNEncoder(nn.Module):
 
 
 def normalize_architecture(architecture: str) -> str:
+    """Map an architecture alias (e.g. ``"res18"``) to its canonical name."""
     key = architecture.strip().lower()
     return _ARCHITECTURE_ALIASES.get(key, key)
 
 
 def build_backbone(architecture: str = "resnet18", pretrained: bool = True):
+    """Return ``(encoder, feature_dim)``.
+
+    The encoder maps a normalised image batch to pooled features of shape
+    ``[batch, feature_dim, 1, 1]`` (the classification head is removed). With
+    ``pretrained=True``, torchvision ImageNet-1K weights are loaded where available.
+    """
     architecture = normalize_architecture(architecture)
 
     if architecture == "resnet18":
@@ -107,4 +144,11 @@ def build_backbone(architecture: str = "resnet18", pretrained: bool = True):
     )
 
 
-__all__ = ["AVAILABLE_ARCHITECTURES", "build_backbone", "normalize_architecture"]
+__all__ = [
+    "AVAILABLE_ARCHITECTURES",
+    "IMAGENET_MEAN",
+    "IMAGENET_STD",
+    "ImageNetInputNormalization",
+    "build_backbone",
+    "normalize_architecture",
+]

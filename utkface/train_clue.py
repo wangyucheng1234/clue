@@ -1,42 +1,74 @@
 #!/usr/bin/env python3
+"""Train CLUE (``--variant fixed_noise``) or CLUE-H (``--variant variable_noise``) on UTKFace.
+
+Training has up to two stages:
+
+1. Optional supervised warm-up (``--pretrain-epochs``): the whole network is
+   trained with a Gaussian NLL on the predictive mean and variance.
+2. CLUE training (``--epochs``): the negative CLUE evidence lower bound is
+   minimised (:mod:`clue_utkface.objectives`). After a warm-up, only
+   ``shared_head`` and ``out`` are trained and the encoder and projector stay
+   frozen; without a warm-up, the whole network is trained.
+
+Targets are standardised with the training-split mean and standard deviation.
+After every epoch, RMSE, MAE and Gaussian NLL are computed on the validation
+split in years. ``best.pt`` keeps the epoch with the lowest
+``--selection-metric``.
+
+Files written to ``--output-dir``:
+
+* ``config.json``: the full :class:`TrainConfig`;
+* ``split_manifest.json``: the train / validation (/ test) file lists;
+* ``history.json``: one record per epoch;
+* ``last.pt`` and ``best.pt``: checkpoints (``pretrain_last.pt`` and
+  ``pretrain_best.pt`` are also written during the warm-up).
+"""
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import os
-import random
 import time
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Tuple
 
-import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from clue_utkface.data import (
-    PackedUTKFaceAgeDataset,
-    StandardScaler1D,
-    UTKFaceAgeDataset,
-    build_split_manifest,
-    load_split_manifest,
-    make_train_val_split,
-    make_utkface_transforms,
-)
+from clue_utkface.data import StandardScaler1D, build_train_val_loaders
+from clue_utkface.metrics import gaussian_nll, regression_metrics
 from clue_utkface.models import (
     AVAILABLE_ARCHITECTURES,
     ResNetCLUE,
     gaussian_nll_loss,
     normalize_architecture,
-    rbf_rho_features,
-    sample_anchor_images,
+)
+from clue_utkface.objectives import clue_elbo_fixed_noise, clue_elbo_variable_noise
+from clue_utkface.prediction import predict_fixed_noise, predict_variable_noise
+from clue_utkface.utils import (
+    VALID_SELECTION_METRICS,
+    save_json,
+    select_metric,
+    set_seed,
+    synchronize_if_cuda,
 )
 
 
 @dataclass
 class TrainConfig:
+    """All settings of a CLUE training run; saved as ``config.json`` and in every checkpoint.
+
+    The defaults are the command-line defaults of :func:`parse_args`. Variances,
+    ``sigma_obs`` and the priors are on the standardised target scale.
+
+    * ``sigma_obs``, ``sigma_f2``, ``ell``: CLUE (``fixed_noise``) only;
+    * ``ell_mu``, ``ell_sigma``, ``logsigma_prior_*``, ``mc_samples`` and
+      ``kl_sigma_weight``: CLUE-H (``variable_noise``) only;
+    * ``n_anchors``: number of query images per step (sampled from the batch);
+    * ``anchor_severity``: pixel-noise standard deviation used to draw query images.
+    """
+
     data_root: str
     output_dir: str
     packed_data: str | None = None
@@ -45,13 +77,13 @@ class TrainConfig:
     seed: int = 0
     split_seed: int = 0
     img_size: int = 224
-    batch_size: int = 64
+    batch_size: int = 512
     epochs: int = 20
     pretrain_epochs: int = 0
     lr: float = 1e-3
     pretrain_lr: float | None = None
     weight_decay: float = 1e-4
-    num_workers: int = 4
+    num_workers: int = 8
     val_ratio: float = 0.1
     split_manifest: str | None = None
     selection_metric: str = "val_rmse"
@@ -60,350 +92,23 @@ class TrainConfig:
     proj_dim: int = 256
     dropout: float = 0.0
     n_anchors: int = 512
-    ell: float = 0.5
-    ell_mu: float = 0.5
-    ell_sigma: float = 1.0
+    ell: float = 0.01
+    ell_mu: float = 0.01
+    ell_sigma: float = 0.01
     sigma_obs: float = 0.15
     sigma_f2: float = 1.0
     prior_mean: float = 0.0
     prior_var: float = 1.0
     logsigma_prior_mean: float = 0.0
     logsigma_prior_var: float = 1.0
-    anchor_severity: float = 0.10
-    mc_samples: int = 16
+    anchor_severity: float = 0.0001
+    mc_samples: int = 512
     kl_sigma_weight: float = 1.0
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-VALID_SELECTION_METRICS = ("val_rmse", "val_mae", "val_nll")
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def synchronize_if_cuda(device: str) -> None:
-    if torch.cuda.is_available() and str(device).startswith("cuda"):
-        torch.cuda.synchronize()
-
-
-def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
-    y_true = y_true.reshape(-1)
-    y_pred = y_pred.reshape(-1)
-    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
-    mae = float(np.mean(np.abs(y_true - y_pred)))
-    return {"rmse": rmse, "mae": mae}
-
-
-def gaussian_nll(y_true: np.ndarray, y_mean: np.ndarray, y_var: np.ndarray) -> float:
-    y_true = y_true.reshape(-1)
-    y_mean = y_mean.reshape(-1)
-    y_var = np.maximum(y_var.reshape(-1), 1e-8)
-    return float(np.mean(0.5 * np.log(2.0 * math.pi * y_var) + 0.5 * (y_true - y_mean) ** 2 / y_var))
-
-
-def select_metric(record: Dict[str, object], metric_name: str) -> float:
-    if metric_name not in VALID_SELECTION_METRICS:
-        raise ValueError(f"selection_metric must be one of {VALID_SELECTION_METRICS}")
-    if metric_name not in record:
-        raise KeyError(f"Metric '{metric_name}' was not found in the training record.")
-    return float(record[metric_name])
-
-
-def kl_normal_diag(mean: torch.Tensor, var: torch.Tensor, prior_mean: float, prior_var: float) -> torch.Tensor:
-    pm = torch.as_tensor(prior_mean, dtype=mean.dtype, device=mean.device)
-    pv = torch.as_tensor(prior_var, dtype=mean.dtype, device=mean.device)
-    var = var.clamp_min(1e-8)
-    return 0.5 * ((var + (mean - pm).pow(2)) / pv - 1.0 + torch.log(pv) - torch.log(var))
-
-
-@torch.no_grad()
-def predict_fixed_noise(
-    model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    sigma_obs: float,
-    device: str,
-):
-    model.eval()
-    mu_all, epi_all, y_all = [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu, var_f = model(xb)
-        mu_all.append(mu.cpu().numpy())
-        epi_all.append(var_f.cpu().numpy())
-        y_all.append(yb.numpy())
-
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    epi_var_norm = np.concatenate(epi_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm * (target_std ** 2)
-    ale_var = np.full_like(epi_var, fill_value=(sigma_obs * target_std) ** 2)
-    pred_var = epi_var + ale_var
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-    }
-
-
-@torch.no_grad()
-def predict_variable_noise(
-    model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    device: str,
-):
-    model.eval()
-    mu_all, epi_all, logn_all, vlogn_all, y_all = [], [], [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu_f, var_f, mu_logsigma, var_logsigma = model(xb)
-        mu_all.append(mu_f.cpu().numpy())
-        epi_all.append(var_f.cpu().numpy())
-        logn_all.append(mu_logsigma.cpu().numpy())
-        vlogn_all.append(var_logsigma.cpu().numpy())
-        y_all.append(yb.numpy())
-
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    epi_var_norm = np.concatenate(epi_all, axis=0).reshape(-1, 1)
-    mu_logsigma = np.concatenate(logn_all, axis=0).reshape(-1, 1)
-    var_logsigma = np.concatenate(vlogn_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm * (target_std ** 2)
-
-    # E[sigma^2] where logsigma ~ N(mu_logsigma, var_logsigma)
-    # sigma^2 = exp(2 * logsigma), so E[sigma^2] = exp(2*mu + 2*var).
-    ale_var_norm = np.exp(2.0 * mu_logsigma + 2.0 * var_logsigma)
-    ale_var = ale_var_norm * (target_std ** 2)
-    pred_var = epi_var + ale_var
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "mu_logsigma": mu_logsigma,
-        "var_logsigma": var_logsigma,
-    }
-
-
-def elbo_ood_batch_images_fixednoise(
-    model: nn.Module,
-    xb: torch.Tensor,
-    yb: torch.Tensor,
-    n_anchors: int,
-    dataset_size: int,
-    ell: float,
-    sigma_obs: float,
-    sigma_f2: float,
-    prior_mean: float,
-    prior_var: float,
-    anchor_severity: float,
-):
-    batch_size = xb.shape[0]
-    device = xb.device
-
-    anchor_imgs = sample_anchor_images(xb, severity=anchor_severity)
-    if anchor_imgs.shape[0] > n_anchors:
-        keep = torch.randperm(anchor_imgs.shape[0], device=device)[:n_anchors]
-        anchor_imgs = anchor_imgs[keep]
-
-    mu_a, var_a, feat_a = model(anchor_imgs, return_features=True)
-    feat_b = model.extract_features(xb)
-
-    m_a = mu_a.squeeze(-1)
-    v_a = var_a.squeeze(-1)
-    rho = rbf_rho_features(feat_a.detach(), feat_b.detach(), ell=ell)
-    
-    # rho = rbf_rho_features(anchor_imgs.view(anchor_imgs.size(0), -1), xb.view(xb.size(0), -1), ell=ell)
-    # print(rho)
-
-    tau2 = sigma_f2 * (1.0 - rho.pow(2))
-    tau2 = tau2.clamp_min(1e-8)
-    var_y = tau2 + sigma_obs ** 2
-
-    y_vec = yb.squeeze(-1)
-    y_exp = y_vec.unsqueeze(0)
-    m_exp = m_a.unsqueeze(1)
-    v_exp = v_a.unsqueeze(1)
-
-    resid2 = (y_exp - rho * m_exp).pow(2) + rho.pow(2) * v_exp
-    loglik = -0.5 * torch.log(2.0 * math.pi * var_y) - 0.5 * resid2 / var_y
-
-    data_term = (dataset_size / batch_size) * (loglik.sum() / max(1, anchor_imgs.shape[0]))
-
-    kl_term = kl_normal_diag(m_a, v_a, prior_mean=prior_mean, prior_var=prior_var).mean()
-    elbo = (data_term - kl_term)
-    return elbo, {
-        "data_term": float(data_term.detach().item()),
-        "kl_term": float(kl_term.detach().item()),
-        "mean_anchor_var": float(v_a.mean().detach().item()),
-        "mean_rho": float(rho.mean().detach().item()),
-    }
-
-
-def elbo_ood_batch_images_variable_noise(
-    model: nn.Module,
-    xb: torch.Tensor,
-    yb: torch.Tensor,
-    n_anchors: int,
-    dataset_size: int,
-    ell_mu: float,
-    ell_sigma: float,
-    prior_mean: float,
-    prior_var: float,
-    logsigma_prior_mean: float,
-    logsigma_prior_var: float,
-    anchor_severity: float,
-    mc_samples: int,
-    kl_sigma_weight: float,
-):
-    batch_size = xb.shape[0]
-    device = xb.device
-
-    anchor_imgs = sample_anchor_images(xb, severity=anchor_severity)
-    if anchor_imgs.shape[0] > n_anchors:
-        keep = torch.randperm(anchor_imgs.shape[0], device=device)[:n_anchors]
-        anchor_imgs = anchor_imgs[keep]
-
-    mu_a, var_a, mu_b, var_b, feat_a = model(anchor_imgs, return_features=True)
-    feat_b = model.extract_features(xb)
-
-    rho_mu = rbf_rho_features(feat_a.detach(), feat_b.detach(), ell=ell_mu)
-    rho_sigma = rbf_rho_features(feat_a.detach(), feat_b.detach(), ell=ell_sigma)
-
-    mu_a = mu_a.squeeze(-1)
-    var_a = var_a.squeeze(-1).clamp_min(1e-8)
-    mu_b = mu_b.squeeze(-1)
-    var_b = var_b.squeeze(-1).clamp_min(1e-8)
-
-    eps_mu = torch.randn((mu_a.shape[0], mc_samples), device=device, dtype=mu_a.dtype)
-    eps_sigma = torch.randn((mu_b.shape[0], mc_samples), device=device, dtype=mu_b.dtype)
-    f_anchor = mu_a.unsqueeze(-1) + eps_mu * torch.sqrt(var_a).unsqueeze(-1)               # [K,S]
-    logs_anchor = mu_b.unsqueeze(-1) + eps_sigma * torch.sqrt(var_b).unsqueeze(-1)         # [K,S]
-
-    cond_mu_mean = rho_mu.unsqueeze(-1) * f_anchor.unsqueeze(1)                              # [K,B,S]
-    cond_mu_var = (prior_var * (1.0 - rho_mu.pow(2))).clamp_min(1e-8).unsqueeze(-1)         # [K,B,1]
-
-    cond_logs_mean = rho_sigma.unsqueeze(-1) * logs_anchor.unsqueeze(1)                      # [K,B,S]
-    cond_logs_var = (logsigma_prior_var * (1.0 - rho_sigma.pow(2))).clamp_min(1e-8).unsqueeze(-1)
-
-    eps_cond_mu = torch.randn_like(cond_mu_mean)
-    eps_cond_logs = torch.randn_like(cond_logs_mean)
-    mu_samples = cond_mu_mean + eps_cond_mu * torch.sqrt(cond_mu_var)
-    logsigma_samples = cond_logs_mean + eps_cond_logs * torch.sqrt(cond_logs_var)
-
-    y = yb.squeeze(-1).unsqueeze(0).unsqueeze(-1)                                            # [1,B,1]
-    var_y = torch.exp(2.0 * logsigma_samples).clamp_min(1e-8)
-    sq = (y - mu_samples).pow(2)
-    logp = -0.5 * math.log(2.0 * math.pi) - logsigma_samples - 0.5 * sq / var_y             # [K,B,S]
-    log_mix = torch.logsumexp(logp, dim=-1) - math.log(mc_samples)                           # [K,B]
-    data_term = (dataset_size / batch_size) * (log_mix.sum() / max(1, anchor_imgs.shape[0]))
-
-    kl_mu = kl_normal_diag(mu_a, var_a, prior_mean=prior_mean, prior_var=prior_var).mean()
-    kl_sigma = kl_normal_diag(
-        mu_b,
-        var_b,
-        prior_mean=logsigma_prior_mean,
-        prior_var=logsigma_prior_var,
-    ).mean()
-    kl_term = kl_mu + kl_sigma_weight * kl_sigma
-    elbo = data_term - kl_term
-    return elbo, {
-        "data_term": float(data_term.detach().item()),
-        "kl_mu": float(kl_mu.detach().item()),
-        "kl_sigma": float(kl_sigma.detach().item()),
-        "mean_mu_rho": float(rho_mu.mean().detach().item()),
-        "mean_sigma_rho": float(rho_sigma.mean().detach().item()),
-        "mean_mu_var": float(var_a.mean().detach().item()),
-        "mean_logsigma_var": float(var_b.mean().detach().item()),
-    }
-
-
-def resolve_train_val_split(cfg: TrainConfig) -> Tuple[List[str], List[str], Dict[str, object]]:
-    if cfg.split_manifest:
-        split_manifest = load_split_manifest(cfg.split_manifest, root=cfg.data_root)
-        train_files = list(split_manifest["train_files"])
-        val_files = list(split_manifest["val_files"])
-    else:
-        train_files, val_files = make_train_val_split(
-            cfg.data_root,
-            val_ratio=cfg.val_ratio,
-            seed=cfg.split_seed,
-        )
-        split_manifest = build_split_manifest(
-            cfg.data_root,
-            train_files,
-            val_files,
-            [],
-            split_seed=cfg.split_seed,
-            val_ratio=cfg.val_ratio,
-            test_ratio=0.0,
-            source="generated_in_train_clue",
-        )
-
-    if not train_files or not val_files:
-        raise ValueError("Training requires non-empty train and validation splits.")
-
-    return train_files, val_files, split_manifest
-
-
-def build_loaders(cfg: TrainConfig):
-    train_files, val_files, split_manifest = resolve_train_val_split(cfg)
-    train_tf, eval_tf = make_utkface_transforms(img_size=cfg.img_size)
-    dataset_cls = PackedUTKFaceAgeDataset if cfg.packed_data else UTKFaceAgeDataset
-    dataset_source = cfg.packed_data if cfg.packed_data else cfg.data_root
-
-    raw_train_ds = dataset_cls(dataset_source, transform=train_tf, file_list=train_files, target_scaler=None)
-    scaler = StandardScaler1D()
-    scaler.fit(raw_train_ds.get_raw_targets())
-
-    train_ds = dataset_cls(dataset_source, transform=train_tf, file_list=train_files, target_scaler=scaler)
-    val_ds = dataset_cls(dataset_source, transform=eval_tf, file_list=val_files, target_scaler=scaler)
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=cfg.num_workers,
-        pin_memory=True,
-        drop_last=True,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        pin_memory=True,
-    )
-    return train_ds, val_ds, train_loader, val_loader, scaler, split_manifest
-
-
-def save_json(path: str, obj) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
-
-
 def set_requires_grad(module: nn.Module, enabled: bool) -> None:
+    """Set ``requires_grad`` on every parameter of ``module``."""
     for parameter in module.parameters():
         parameter.requires_grad = enabled
 
@@ -413,6 +118,7 @@ def enable_full_model_training(model: ResNetCLUE) -> None:
 
 
 def enable_head_only_finetuning(model: ResNetCLUE) -> None:
+    """Freeze the encoder and projector (the kernel features); train ``shared_head`` and ``out``."""
     set_requires_grad(model.encoder, False)
     set_requires_grad(model.projector, False)
     set_requires_grad(model.shared_head, True)
@@ -420,6 +126,7 @@ def enable_head_only_finetuning(model: ResNetCLUE) -> None:
 
 
 def set_model_mode_for_phase(model: ResNetCLUE, head_only: bool) -> None:
+    """Put the model in training mode, keeping frozen modules in eval mode (BatchNorm, dropout)."""
     model.train()
     if head_only:
         # Keep the frozen feature extractor deterministic during head-only finetuning.
@@ -428,6 +135,7 @@ def set_model_mode_for_phase(model: ResNetCLUE, head_only: bool) -> None:
 
 
 def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
+    """Adam over the parameters that currently require gradients."""
     params = [parameter for parameter in model.parameters() if parameter.requires_grad]
     if not params:
         raise ValueError("No trainable parameters were found for the optimizer.")
@@ -435,6 +143,7 @@ def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.o
 
 
 def count_parameters(model: nn.Module) -> Tuple[int, int]:
+    """Return ``(total, trainable)`` parameter counts."""
     total = sum(parameter.numel() for parameter in model.parameters())
     trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
     return total, trainable
@@ -446,6 +155,11 @@ def supervised_pretrain_loss(
     xb: torch.Tensor,
     yb: torch.Tensor,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Warm-up loss: Gaussian NLL of ``yb`` under the model's predictive mean and variance.
+
+    The predictive variance is ``var_f + sigma_obs**2`` for CLUE and
+    ``var_f + E[sigma^2]`` for CLUE-H.
+    """
     if cfg.variant == "fixed_noise":
         mu, var_f = model(xb)
         pred_var = var_f + cfg.sigma_obs ** 2
@@ -460,12 +174,57 @@ def supervised_pretrain_loss(
     }
 
 
+def clue_objective(
+    cfg: TrainConfig,
+    model: ResNetCLUE,
+    xb: torch.Tensor,
+    yb: torch.Tensor,
+    dataset_size: int,
+) -> Tuple[torch.Tensor, Dict[str, float], Dict[str, str]]:
+    """Return ``(elbo, stats, progress_bar_postfix)`` for one CLUE / CLUE-H training step."""
+    if cfg.variant == "fixed_noise":
+        elbo, stats = clue_elbo_fixed_noise(
+            model=model,
+            xb=xb,
+            yb=yb,
+            n_anchors=cfg.n_anchors,
+            dataset_size=dataset_size,
+            ell=cfg.ell,
+            sigma_obs=cfg.sigma_obs,
+            sigma_f2=cfg.sigma_f2,
+            prior_mean=cfg.prior_mean,
+            prior_var=cfg.prior_var,
+            anchor_severity=cfg.anchor_severity,
+        )
+        postfix = {"loss": f"{-elbo.item():.3f}", "rho": f"{stats['mean_rho']:.3f}"}
+    else:
+        elbo, stats = clue_elbo_variable_noise(
+            model=model,
+            xb=xb,
+            yb=yb,
+            n_anchors=cfg.n_anchors,
+            dataset_size=dataset_size,
+            ell_mu=cfg.ell_mu,
+            ell_sigma=cfg.ell_sigma,
+            prior_mean=cfg.prior_mean,
+            prior_var=cfg.prior_var,
+            logsigma_prior_mean=cfg.logsigma_prior_mean,
+            logsigma_prior_var=cfg.logsigma_prior_var,
+            anchor_severity=cfg.anchor_severity,
+            mc_samples=cfg.mc_samples,
+            kl_sigma_weight=cfg.kl_sigma_weight,
+        )
+        postfix = {"loss": f"{-elbo.item():.3f}", "rho_mu": f"{stats['mean_mu_rho']:.3f}"}
+    return elbo, stats, postfix
+
+
 def evaluate_model(
     cfg: TrainConfig,
     model: nn.Module,
     loader: DataLoader,
     scaler: StandardScaler1D,
 ) -> Dict[str, object]:
+    """Validation RMSE, MAE and Gaussian NLL, in years."""
     if cfg.variant == "fixed_noise":
         pred = predict_fixed_noise(model, loader, scaler, cfg.sigma_obs, cfg.device)
     else:
@@ -489,6 +248,7 @@ def build_epoch_record(
     train_time_sec: float,
     eval_result: Dict[str, object],
 ) -> Dict[str, object]:
+    """Build one ``history.json`` entry; running training statistics are averaged over steps."""
     record: Dict[str, object] = {
         "epoch": global_epoch,
         "stage": stage,
@@ -512,6 +272,7 @@ def build_checkpoint(
     scaler: StandardScaler1D,
     record: Dict[str, object],
 ) -> Dict[str, object]:
+    """Checkpoint contents; ``eval_checkpoint.py`` rebuilds the model from ``config``."""
     return {
         "epoch": int(record["epoch"]),
         "stage": record["stage"],
@@ -526,6 +287,7 @@ def build_checkpoint(
 
 
 def train(cfg: TrainConfig) -> None:
+    """Run the optional warm-up and the CLUE stage, writing all artefacts to ``cfg.output_dir``."""
     if cfg.variant not in {"fixed_noise", "variable_noise"}:
         raise ValueError("variant must be 'fixed_noise' or 'variable_noise'")
     if cfg.selection_metric not in VALID_SELECTION_METRICS:
@@ -541,7 +303,9 @@ def train(cfg: TrainConfig) -> None:
     set_seed(cfg.seed)
     save_json(os.path.join(cfg.output_dir, "config.json"), asdict(cfg))
 
-    train_ds, val_ds, train_loader, val_loader, scaler, split_manifest = build_loaders(cfg)
+    train_ds, val_ds, train_loader, val_loader, scaler, split_manifest = build_train_val_loaders(
+        cfg, source="generated_in_train_clue"
+    )
     save_json(os.path.join(cfg.output_dir, "split_manifest.json"), split_manifest)
     print(
         f"using split sizes: train={len(train_ds)} val={len(val_ds)} "
@@ -669,40 +433,7 @@ def train(cfg: TrainConfig) -> None:
                 xb = xb.to(cfg.device, non_blocking=True)
                 yb = yb.to(cfg.device, non_blocking=True)
 
-                if cfg.variant == "fixed_noise":
-                    elbo, stats = elbo_ood_batch_images_fixednoise(
-                        model=model,
-                        xb=xb,
-                        yb=yb,
-                        n_anchors=cfg.n_anchors,
-                        dataset_size=len(train_ds),
-                        ell=cfg.ell,
-                        sigma_obs=cfg.sigma_obs,
-                        sigma_f2=cfg.sigma_f2,
-                        prior_mean=cfg.prior_mean,
-                        prior_var=cfg.prior_var,
-                        anchor_severity=cfg.anchor_severity,
-                    )
-                    postfix = {"loss": f"{-elbo.item():.3f}", "rho": f"{stats['mean_rho']:.3f}"}
-                else:
-                    elbo, stats = elbo_ood_batch_images_variable_noise(
-                        model=model,
-                        xb=xb,
-                        yb=yb,
-                        n_anchors=cfg.n_anchors,
-                        dataset_size=len(train_ds),
-                        ell_mu=cfg.ell_mu,
-                        ell_sigma=cfg.ell_sigma,
-                        prior_mean=cfg.prior_mean,
-                        prior_var=cfg.prior_var,
-                        logsigma_prior_mean=cfg.logsigma_prior_mean,
-                        logsigma_prior_var=cfg.logsigma_prior_var,
-                        anchor_severity=cfg.anchor_severity,
-                        mc_samples=cfg.mc_samples,
-                        kl_sigma_weight=cfg.kl_sigma_weight,
-                    )
-                    postfix = {"loss": f"{-elbo.item():.3f}", "rho_mu": f"{stats['mean_mu_rho']:.3f}"}
-
+                elbo, stats, postfix = clue_objective(cfg, model, xb, yb, dataset_size=len(train_ds))
                 loss = -elbo
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -754,59 +485,103 @@ def train(cfg: TrainConfig) -> None:
 
 
 def parse_args() -> TrainConfig:
+    """Parse the command line into a :class:`TrainConfig`."""
     p = argparse.ArgumentParser(description="Train CLUE on UTKFace age regression")
     p.add_argument("--data-root", type=str, required=True)
     p.add_argument("--output-dir", type=str, required=True)
     p.add_argument(
         "--packed-data",
         type=str,
-        default=None,
+        default=TrainConfig.packed_data,
         help="Optional SQLite dataset created by pack_utkface.py. Splits still use UTKFace filenames.",
     )
-    p.add_argument("--variant", type=str, default="fixed_noise", choices=["fixed_noise", "variable_noise"])
+    p.add_argument(
+        "--variant",
+        type=str,
+        default=TrainConfig.variant,
+        choices=["fixed_noise", "variable_noise"],
+        help="fixed_noise = CLUE (homoscedastic noise); variable_noise = CLUE-H (heteroscedastic noise).",
+    )
     p.add_argument(
         "--architecture",
         type=normalize_architecture,
-        default="resnet18",
+        default=TrainConfig.architecture,
         choices=AVAILABLE_ARCHITECTURES,
         help="Backbone to use: resnet18, cnn3, cnn4, vgg11, vgg13, or vgg16.",
     )
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--split-seed", type=int, default=0)
-    p.add_argument("--img-size", type=int, default=224)
-    p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--epochs", type=int, default=20, help="Number of CLUE finetuning epochs.")
-    p.add_argument("--pretrain-epochs", type=int, default=0, help="Optional supervised full-model warmup before CLUE.")
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--seed", type=int, default=TrainConfig.seed)
+    p.add_argument("--split-seed", type=int, default=TrainConfig.split_seed)
+    p.add_argument("--img-size", type=int, default=TrainConfig.img_size)
+    p.add_argument("--batch-size", type=int, default=TrainConfig.batch_size)
+    p.add_argument("--epochs", type=int, default=TrainConfig.epochs, help="Number of CLUE training epochs.")
+    p.add_argument(
+        "--pretrain-epochs",
+        type=int,
+        default=TrainConfig.pretrain_epochs,
+        help="Optional supervised full-model warmup before CLUE.",
+    )
+    p.add_argument("--lr", type=float, default=TrainConfig.lr)
     p.add_argument(
         "--pretrain-lr",
         type=float,
-        default=None,
+        default=TrainConfig.pretrain_lr,
         help="Optional learning rate for the supervised pretraining stage. Defaults to --lr.",
     )
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--num-workers", type=int, default=8)
-    p.add_argument("--val-ratio", type=float, default=0.1)
-    p.add_argument("--split-manifest", type=str, default=None)
-    p.add_argument("--selection-metric", type=str, default="val_rmse", choices=VALID_SELECTION_METRICS)
-    p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--hidden-dim", type=int, default=256)
-    p.add_argument("--proj-dim", type=int, default=256)
-    p.add_argument("--dropout", type=float, default=0.0)
-    p.add_argument("--n-anchors", type=int, default=512)
-    p.add_argument("--ell", type=float, default=0.01)
-    p.add_argument("--ell-mu", type=float, default=0.01)
-    p.add_argument("--ell-sigma", type=float, default=0.01)
-    p.add_argument("--sigma-obs", type=float, default=0.15)
-    p.add_argument("--sigma-f2", type=float, default=1.0)
-    p.add_argument("--prior-mean", type=float, default=0.0)
-    p.add_argument("--prior-var", type=float, default=1.0)
-    p.add_argument("--logsigma-prior-mean", type=float, default=0.0)
-    p.add_argument("--logsigma-prior-var", type=float, default=1.0)
-    p.add_argument("--anchor-severity", type=float, default=0.0001)
-    p.add_argument("--mc-samples", type=int, default=512)
-    p.add_argument("--kl-sigma-weight", type=float, default=1.0)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--weight-decay", type=float, default=TrainConfig.weight_decay)
+    p.add_argument("--num-workers", type=int, default=TrainConfig.num_workers)
+    p.add_argument("--val-ratio", type=float, default=TrainConfig.val_ratio)
+    p.add_argument(
+        "--split-manifest",
+        type=str,
+        default=TrainConfig.split_manifest,
+        help="JSON split file (e.g. splits/utkface_seed0.json). If omitted, a train/val split is generated.",
+    )
+    p.add_argument(
+        "--selection-metric", type=str, default=TrainConfig.selection_metric, choices=VALID_SELECTION_METRICS
+    )
+    p.add_argument(
+        "--pretrained",
+        action=argparse.BooleanOptionalAction,
+        default=TrainConfig.pretrained,
+        help="Initialise the backbone with ImageNet weights.",
+    )
+    p.add_argument("--hidden-dim", type=int, default=TrainConfig.hidden_dim)
+    p.add_argument("--proj-dim", type=int, default=TrainConfig.proj_dim)
+    p.add_argument("--dropout", type=float, default=TrainConfig.dropout)
+    p.add_argument(
+        "--n-anchors", type=int, default=TrainConfig.n_anchors, help="Query images per step (at most the batch size)."
+    )
+    p.add_argument("--ell", type=float, default=TrainConfig.ell, help="RBF kernel lengthscale (CLUE).")
+    p.add_argument(
+        "--ell-mu", type=float, default=TrainConfig.ell_mu, help="Lengthscale of the mean kernel (CLUE-H)."
+    )
+    p.add_argument(
+        "--ell-sigma", type=float, default=TrainConfig.ell_sigma, help="Lengthscale of the log-noise kernel (CLUE-H)."
+    )
+    p.add_argument(
+        "--sigma-obs",
+        type=float,
+        default=TrainConfig.sigma_obs,
+        help="Observation noise std on the standardised scale (CLUE).",
+    )
+    p.add_argument(
+        "--sigma-f2", type=float, default=TrainConfig.sigma_f2, help="Kernel amplitude k_f(x, x) (CLUE)."
+    )
+    p.add_argument("--prior-mean", type=float, default=TrainConfig.prior_mean)
+    p.add_argument("--prior-var", type=float, default=TrainConfig.prior_var)
+    p.add_argument("--logsigma-prior-mean", type=float, default=TrainConfig.logsigma_prior_mean)
+    p.add_argument("--logsigma-prior-var", type=float, default=TrainConfig.logsigma_prior_var)
+    p.add_argument(
+        "--anchor-severity",
+        type=float,
+        default=TrainConfig.anchor_severity,
+        help="Pixel-noise std used to draw query images from the batch.",
+    )
+    p.add_argument(
+        "--mc-samples", type=int, default=TrainConfig.mc_samples, help="Monte Carlo samples per query (CLUE-H)."
+    )
+    p.add_argument("--kl-sigma-weight", type=float, default=TrainConfig.kl_sigma_weight)
+    p.add_argument("--device", type=str, default=TrainConfig.device)
     args = p.parse_args()
     return TrainConfig(**vars(args))
 

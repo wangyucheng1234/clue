@@ -1,31 +1,32 @@
 #!/usr/bin/env python3
+"""Train a baseline uncertainty model on UTKFace age regression.
+
+``--method`` selects the baseline (paper name in brackets):
+
+* ``der`` [EDR]: deep evidential regression (Amini et al., 2020);
+* ``der_elbo`` [EDR-ELBO]: evidential regression with an ELBO-style regulariser;
+* ``mc_dropout`` [MC Dropout]: heteroscedastic Gaussian regressor with test-time dropout;
+* ``bbb`` [MFVI-BNN]: Bayes-by-Backprop regression head on a deterministic encoder.
+
+All baselines use the same backbones, data pipeline, target standardisation
+and validation metrics as ``train_clue.py``. The files written to
+``--output-dir`` are also the same: ``config.json``, ``split_manifest.json``,
+``history.json``, ``last.pt`` and ``best.pt``.
+"""
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import os
-import random
 import time
 from dataclasses import asdict, dataclass
 from typing import Dict, List, Tuple
 
-import numpy as np
 import torch
 from torch import nn
-from torch.distributions import StudentT
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from clue_utkface.data import (
-    PackedUTKFaceAgeDataset,
-    StandardScaler1D,
-    UTKFaceAgeDataset,
-    build_split_manifest,
-    load_split_manifest,
-    make_train_val_split,
-    make_utkface_transforms,
-)
+from clue_utkface.data import build_train_val_loaders
+from clue_utkface.metrics import regression_metrics
 from clue_utkface.models import (
     AVAILABLE_ARCHITECTURES,
     BackboneBBBRegressor,
@@ -36,21 +37,30 @@ from clue_utkface.models import (
     gaussian_nll_loss,
     normalize_architecture,
 )
-
-
-AVAILABLE_BASELINE_METHODS = ("der", "der_elbo", "mc_dropout", "bbb")
-VALID_SELECTION_METRICS = ("val_rmse", "val_mae", "val_nll")
-
-_METHOD_ALIASES = {
-    "bayes_by_backprop": "bbb",
-    "bayes-by-backprop": "bbb",
-    "mcdropout": "mc_dropout",
-    "mc-dropout": "mc_dropout",
-}
+from clue_utkface.prediction import predict_der, predict_sampled_gaussian
+from clue_utkface.utils import (
+    AVAILABLE_BASELINE_METHODS,
+    VALID_SELECTION_METRICS,
+    normalize_baseline_method,
+    save_json,
+    select_metric,
+    set_seed,
+    synchronize_if_cuda,
+)
 
 
 @dataclass
 class BaselineConfig:
+    """All settings of a baseline training run; saved as ``config.json`` and in every checkpoint.
+
+    The defaults are the command-line defaults of :func:`parse_args`.
+
+    * ``lamb``: regulariser weight (EDR, EDR-ELBO);
+    * ``dropout``: dropout rate of the head (EDR, MC Dropout);
+    * ``eval_samples``: predictive samples for validation (MC Dropout, MFVI-BNN);
+    * ``train_samples``, ``kl_weight``, ``bbb_prior_std``, ``bbb_init_rho``: MFVI-BNN only.
+    """
+
     data_root: str
     output_dir: str
     packed_data: str | None = None
@@ -59,17 +69,17 @@ class BaselineConfig:
     seed: int = 0
     split_seed: int = 0
     img_size: int = 224
-    batch_size: int = 64
+    batch_size: int = 512
     epochs: int = 20
     lr: float = 1e-3
     weight_decay: float = 1e-4
-    num_workers: int = 4
+    num_workers: int = 8
     val_ratio: float = 0.1
     split_manifest: str | None = None
     selection_metric: str = "val_rmse"
     pretrained: bool = True
     hidden_dim: int = 256
-    dropout: float = 0.1
+    dropout: float = 0.0
     lamb: float = 1e-3
     eval_samples: int = 30
     train_samples: int = 1
@@ -79,279 +89,8 @@ class BaselineConfig:
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def normalize_baseline_method(method: str) -> str:
-    key = method.strip().lower()
-    return _METHOD_ALIASES.get(key, key)
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def synchronize_if_cuda(device: str) -> None:
-    if torch.cuda.is_available() and str(device).startswith("cuda"):
-        torch.cuda.synchronize()
-
-
-def regression_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
-    y_true = y_true.reshape(-1)
-    y_pred = y_pred.reshape(-1)
-    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
-    mae = float(np.mean(np.abs(y_true - y_pred)))
-    return {"rmse": rmse, "mae": mae}
-
-
-def select_metric(record: Dict[str, float], metric_name: str) -> float:
-    if metric_name not in VALID_SELECTION_METRICS:
-        raise ValueError(f"selection_metric must be one of {VALID_SELECTION_METRICS}")
-    if metric_name not in record:
-        raise KeyError(f"Metric '{metric_name}' was not found in the training record.")
-    return float(record[metric_name])
-
-
-def gaussian_mixture_nll(
-    y_true: np.ndarray,
-    component_means: np.ndarray,
-    component_vars: np.ndarray,
-) -> float:
-    y_true = y_true.reshape(-1)
-    component_means = component_means.reshape(component_means.shape[0], -1)
-    component_vars = np.maximum(component_vars.reshape(component_vars.shape[0], -1), 1e-8)
-
-    log_probs = -0.5 * (
-        np.log(2.0 * math.pi * component_vars)
-        + (y_true[None, :] - component_means) ** 2 / component_vars
-    )
-    max_log_prob = np.max(log_probs, axis=0, keepdims=True)
-    log_mean_prob = max_log_prob + np.log(np.mean(np.exp(log_probs - max_log_prob), axis=0, keepdims=True))
-    return float(-np.mean(log_mean_prob))
-
-
-def summarize_sampled_gaussian_predictions(
-    mean_samples_norm: np.ndarray,
-    var_samples_norm: np.ndarray,
-    y_norm: np.ndarray,
-    scaler: StandardScaler1D,
-) -> Dict[str, object]:
-    mean_samples_norm = mean_samples_norm.reshape(mean_samples_norm.shape[0], -1)
-    var_samples_norm = np.maximum(var_samples_norm.reshape(var_samples_norm.shape[0], -1), 1e-8)
-    y_norm = y_norm.reshape(-1)
-
-    mean_norm = mean_samples_norm.mean(axis=0)
-    epi_var_norm = mean_samples_norm.var(axis=0)
-    ale_var_norm = var_samples_norm.mean(axis=0)
-    pred_var_norm = epi_var_norm + ale_var_norm
-
-    y_pred = scaler.inverse_transform(mean_norm.reshape(-1, 1))
-    y_true = scaler.inverse_transform(y_norm.reshape(-1, 1))
-
-    target_std = float(scaler.std_)
-    epi_var = epi_var_norm.reshape(-1, 1) * (target_std ** 2)
-    ale_var = ale_var_norm.reshape(-1, 1) * (target_std ** 2)
-    pred_var = pred_var_norm.reshape(-1, 1) * (target_std ** 2)
-
-    component_means = scaler.inverse_transform(mean_samples_norm.reshape(-1, 1)).reshape(mean_samples_norm.shape[0], -1)
-    component_vars = var_samples_norm * (target_std ** 2)
-    nll = gaussian_mixture_nll(y_true.reshape(-1), component_means, component_vars)
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "nll": nll,
-    }
-
-
-@torch.no_grad()
-def predict_der(model: nn.Module, loader: DataLoader, scaler: StandardScaler1D, device: str):
-    model.eval()
-    mu_all, v_all, a_all, b_all, y_all = [], [], [], [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True)
-        mu, v, alpha, beta = model(xb)
-        mu_all.append(mu.cpu().numpy())
-        v_all.append(v.cpu().numpy())
-        a_all.append(alpha.cpu().numpy())
-        b_all.append(beta.cpu().numpy())
-        y_all.append(yb.numpy())
-
-    mu_norm = np.concatenate(mu_all, axis=0).reshape(-1, 1)
-    v = np.concatenate(v_all, axis=0).reshape(-1, 1)
-    alpha = np.concatenate(a_all, axis=0).reshape(-1, 1)
-    beta = np.concatenate(b_all, axis=0).reshape(-1, 1)
-    y_norm = np.concatenate(y_all, axis=0).reshape(-1, 1)
-
-    y_pred = scaler.inverse_transform(mu_norm)
-    y_true = scaler.inverse_transform(y_norm)
-
-    target_std = float(scaler.std_)
-    ale_var_norm = beta / np.maximum(alpha - 1.0, 1e-6)
-    epi_var_norm = beta / np.maximum(v * (alpha - 1.0), 1e-6)
-    pred_var_norm = beta * (1.0 + v) / np.maximum(v * (alpha - 1.0), 1e-6)
-
-    ale_var = ale_var_norm * (target_std ** 2)
-    epi_var = epi_var_norm * (target_std ** 2)
-    pred_var = pred_var_norm * (target_std ** 2)
-
-    df = np.maximum(2.0 * alpha, 1e-6)
-    scale_sq = beta * (1.0 + v) / np.maximum(v * alpha, 1e-6)
-    scale = np.sqrt(np.maximum(scale_sq, 1e-8))
-    scale_orig = scale * target_std
-
-    y_true_t = torch.as_tensor(y_true, dtype=torch.float32).view(-1, 1)
-    df_t = torch.as_tensor(df, dtype=torch.float32)
-    loc_t = torch.as_tensor(y_pred, dtype=torch.float32)
-    scale_t = torch.as_tensor(scale_orig, dtype=torch.float32)
-    dist = StudentT(df_t, loc=loc_t, scale=scale_t)
-    nll = float(-dist.log_prob(y_true_t).mean().item())
-
-    return {
-        "y_true": y_true,
-        "y_pred": y_pred,
-        "epistemic_var": epi_var,
-        "aleatoric_var": ale_var,
-        "predictive_var": pred_var,
-        "nll": nll,
-        "predictive_distribution": "student_t",
-    }
-
-
-@torch.no_grad()
-def predict_sampled_gaussian(
-    model: nn.Module,
-    loader: DataLoader,
-    scaler: StandardScaler1D,
-    device: str,
-    num_samples: int,
-    use_mc_dropout: bool,
-) -> Dict[str, object]:
-    if num_samples <= 0:
-        raise ValueError("num_samples must be positive for sampled Gaussian baselines.")
-
-    model.eval()
-    if use_mc_dropout and hasattr(model, "set_mc_dropout"):
-        model.set_mc_dropout(True)
-
-    y_true_all, y_pred_all = [], []
-    epi_all, ale_all, pred_all = [], [], []
-    total_nll = 0.0
-    total_examples = 0
-
-    try:
-        for xb, yb in loader:
-            xb = xb.to(device, non_blocking=True)
-            mean_samples = []
-            var_samples = []
-            for _ in range(num_samples):
-                if use_mc_dropout:
-                    mean, var = model(xb)
-                else:
-                    mean, var = model(xb, sample=True)
-                mean_samples.append(mean.cpu().numpy())
-                var_samples.append(var.cpu().numpy())
-
-            batch_pred = summarize_sampled_gaussian_predictions(
-                mean_samples_norm=np.stack(mean_samples, axis=0),
-                var_samples_norm=np.stack(var_samples, axis=0),
-                y_norm=yb.numpy(),
-                scaler=scaler,
-            )
-
-            batch_size = len(yb)
-            y_true_all.append(batch_pred["y_true"])
-            y_pred_all.append(batch_pred["y_pred"])
-            epi_all.append(batch_pred["epistemic_var"])
-            ale_all.append(batch_pred["aleatoric_var"])
-            pred_all.append(batch_pred["predictive_var"])
-            total_nll += float(batch_pred["nll"]) * batch_size
-            total_examples += batch_size
-    finally:
-        if use_mc_dropout and hasattr(model, "set_mc_dropout"):
-            model.set_mc_dropout(False)
-
-    return {
-        "y_true": np.concatenate(y_true_all, axis=0),
-        "y_pred": np.concatenate(y_pred_all, axis=0),
-        "epistemic_var": np.concatenate(epi_all, axis=0),
-        "aleatoric_var": np.concatenate(ale_all, axis=0),
-        "predictive_var": np.concatenate(pred_all, axis=0),
-        "nll": float(total_nll / max(1, total_examples)),
-        "predictive_distribution": "gaussian",
-        "predictive_samples": int(num_samples),
-    }
-
-
-def resolve_train_val_split(cfg: BaselineConfig) -> Tuple[List[str], List[str], Dict[str, object]]:
-    if cfg.split_manifest:
-        split_manifest = load_split_manifest(cfg.split_manifest, root=cfg.data_root)
-        train_files = list(split_manifest["train_files"])
-        val_files = list(split_manifest["val_files"])
-    else:
-        train_files, val_files = make_train_val_split(
-            cfg.data_root,
-            val_ratio=cfg.val_ratio,
-            seed=cfg.split_seed,
-        )
-        split_manifest = build_split_manifest(
-            cfg.data_root,
-            train_files,
-            val_files,
-            [],
-            split_seed=cfg.split_seed,
-            val_ratio=cfg.val_ratio,
-            test_ratio=0.0,
-            source="generated_in_train_baseline",
-        )
-
-    if not train_files or not val_files:
-        raise ValueError("Training requires non-empty train and validation splits.")
-
-    return train_files, val_files, split_manifest
-
-
-def build_loaders(cfg: BaselineConfig):
-    train_files, val_files, split_manifest = resolve_train_val_split(cfg)
-    train_tf, eval_tf = make_utkface_transforms(img_size=cfg.img_size)
-    dataset_cls = PackedUTKFaceAgeDataset if cfg.packed_data else UTKFaceAgeDataset
-    dataset_source = cfg.packed_data if cfg.packed_data else cfg.data_root
-
-    raw_train_ds = dataset_cls(dataset_source, transform=train_tf, file_list=train_files, target_scaler=None)
-    scaler = StandardScaler1D()
-    scaler.fit(raw_train_ds.get_raw_targets())
-
-    train_ds = dataset_cls(dataset_source, transform=train_tf, file_list=train_files, target_scaler=scaler)
-    val_ds = dataset_cls(dataset_source, transform=eval_tf, file_list=val_files, target_scaler=scaler)
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=cfg.num_workers,
-        pin_memory=True,
-        drop_last=True,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=cfg.batch_size,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        pin_memory=True,
-    )
-    return train_ds, val_ds, train_loader, val_loader, scaler, split_manifest
-
-
-def save_json(path: str, obj) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2)
-
-
 def build_model(cfg: BaselineConfig) -> nn.Module:
+    """Instantiate the network for ``cfg.method``."""
     if cfg.method in {"der", "der_elbo"}:
         return ResNetDER(
             architecture=cfg.architecture,
@@ -380,7 +119,46 @@ def build_model(cfg: BaselineConfig) -> nn.Module:
     raise ValueError(f"Unsupported baseline method: {cfg.method}")
 
 
+def baseline_loss(
+    cfg: BaselineConfig,
+    model: nn.Module,
+    xb: torch.Tensor,
+    yb: torch.Tensor,
+    dataset_size: int,
+) -> Tuple[torch.Tensor, Dict[str, float], Dict[str, str]]:
+    """Return ``(loss, stats, progress_bar_postfix)`` for one training step.
+
+    * EDR / EDR-ELBO: the evidential loss with weight ``cfg.lamb``.
+    * MC Dropout: Gaussian NLL.
+    * MFVI-BNN: Gaussian NLL averaged over ``cfg.train_samples`` weight samples,
+      plus ``cfg.kl_weight * KL / N``. ``stats`` then holds the two terms.
+    """
+    stats: Dict[str, float] = {}
+    if cfg.method in {"der", "der_elbo"}:
+        loss_fn = evidential_regression_loss if cfg.method == "der" else evidential_regression_elbo_loss
+        pred = model(xb)
+        loss = loss_fn(pred, yb, lamb=cfg.lamb)
+        postfix = {"loss": f"{loss.item():.3f}"}
+    elif cfg.method == "mc_dropout":
+        mean, var = model(xb)
+        loss = gaussian_nll_loss(mean, yb, var)
+        postfix = {"loss": f"{loss.item():.3f}"}
+    else:
+        data_loss = 0.0
+        for _ in range(cfg.train_samples):
+            mean, var = model(xb, sample=True)
+            data_loss = data_loss + gaussian_nll_loss(mean, yb, var)
+        data_loss = data_loss / cfg.train_samples
+        kl_term = model.kl_divergence() / max(1, dataset_size)
+        loss = data_loss + cfg.kl_weight * kl_term
+        stats["train_data_loss"] = float(data_loss.item())
+        stats["train_kl"] = float(kl_term.item())
+        postfix = {"loss": f"{loss.item():.3f}", "kl": f"{kl_term.item():.3f}"}
+    return loss, stats, postfix
+
+
 def train(cfg: BaselineConfig) -> None:
+    """Train ``cfg.method``, writing all artefacts to ``cfg.output_dir``."""
     cfg.method = normalize_baseline_method(cfg.method)
     if cfg.method not in AVAILABLE_BASELINE_METHODS:
         raise ValueError(f"method must be one of {AVAILABLE_BASELINE_METHODS}")
@@ -397,7 +175,9 @@ def train(cfg: BaselineConfig) -> None:
     set_seed(cfg.seed)
     save_json(os.path.join(cfg.output_dir, "config.json"), asdict(cfg))
 
-    train_ds, val_ds, train_loader, val_loader, scaler, split_manifest = build_loaders(cfg)
+    train_ds, val_ds, train_loader, val_loader, scaler, split_manifest = build_train_val_loaders(
+        cfg, source="generated_in_train_baseline"
+    )
     save_json(os.path.join(cfg.output_dir, "split_manifest.json"), split_manifest)
     print(
         f"using split sizes: train={len(train_ds)} val={len(val_ds)} "
@@ -413,12 +193,6 @@ def train(cfg: BaselineConfig) -> None:
     best_metric_value = float("inf")
     best_epoch = -1
 
-    loss_fn = None
-    if cfg.method == "der":
-        loss_fn = evidential_regression_loss
-    elif cfg.method == "der_elbo":
-        loss_fn = evidential_regression_elbo_loss
-
     for epoch in range(1, cfg.epochs + 1):
         model.train()
         running: Dict[str, float] = {"train_loss": 0.0}
@@ -431,25 +205,9 @@ def train(cfg: BaselineConfig) -> None:
             xb = xb.to(cfg.device, non_blocking=True)
             yb = yb.to(cfg.device, non_blocking=True)
 
-            if cfg.method in {"der", "der_elbo"}:
-                pred = model(xb)
-                loss = loss_fn(pred, yb, lamb=cfg.lamb)
-                postfix = {"loss": f"{loss.item():.3f}"}
-            elif cfg.method == "mc_dropout":
-                mean, var = model(xb)
-                loss = gaussian_nll_loss(mean, yb, var)
-                postfix = {"loss": f"{loss.item():.3f}"}
-            else:
-                data_loss = 0.0
-                for _ in range(cfg.train_samples):
-                    mean, var = model(xb, sample=True)
-                    data_loss = data_loss + gaussian_nll_loss(mean, yb, var)
-                data_loss = data_loss / cfg.train_samples
-                kl_term = model.kl_divergence() / max(1, len(train_ds))
-                loss = data_loss + cfg.kl_weight * kl_term
-                running["train_data_loss"] = running.get("train_data_loss", 0.0) + float(data_loss.item())
-                running["train_kl"] = running.get("train_kl", 0.0) + float(kl_term.item())
-                postfix = {"loss": f"{loss.item():.3f}", "kl": f"{kl_term.item():.3f}"}
+            loss, stats, postfix = baseline_loss(cfg, model, xb, yb, dataset_size=len(train_ds))
+            for key, value in stats.items():
+                running[key] = running.get(key, 0.0) + value
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -461,6 +219,7 @@ def train(cfg: BaselineConfig) -> None:
         synchronize_if_cuda(cfg.device)
         train_time_sec = time.perf_counter() - train_start
 
+        # Validation: RMSE / MAE of the predictive mean and the method's own predictive NLL.
         if cfg.method in {"der", "der_elbo"}:
             pred = predict_der(model, val_loader, scaler, cfg.device)
         else:
@@ -521,56 +280,91 @@ def train(cfg: BaselineConfig) -> None:
 
 
 def parse_args() -> BaselineConfig:
+    """Parse the command line into a :class:`BaselineConfig`."""
     p = argparse.ArgumentParser(description="Train baseline uncertainty models on UTKFace age regression")
     p.add_argument("--data-root", type=str, required=True)
     p.add_argument("--output-dir", type=str, required=True)
     p.add_argument(
         "--packed-data",
         type=str,
-        default=None,
+        default=BaselineConfig.packed_data,
         help="Optional SQLite dataset created by pack_utkface.py. Splits still use UTKFace filenames.",
     )
     p.add_argument(
         "--method",
         type=normalize_baseline_method,
-        default="der",
+        default=BaselineConfig.method,
         choices=AVAILABLE_BASELINE_METHODS,
         help="Baseline to train: der, der_elbo, mc_dropout, or bbb.",
     )
     p.add_argument(
         "--architecture",
         type=normalize_architecture,
-        default="resnet18",
+        default=BaselineConfig.architecture,
         choices=AVAILABLE_ARCHITECTURES,
         help="Backbone to use: resnet18, cnn3, cnn4, vgg11, vgg13, or vgg16.",
     )
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--split-seed", type=int, default=0)
-    p.add_argument("--img-size", type=int, default=224)
-    p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--epochs", type=int, default=20)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--num-workers", type=int, default=8)
-    p.add_argument("--val-ratio", type=float, default=0.1)
-    p.add_argument("--split-manifest", type=str, default=None)
+    p.add_argument("--seed", type=int, default=BaselineConfig.seed)
+    p.add_argument("--split-seed", type=int, default=BaselineConfig.split_seed)
+    p.add_argument("--img-size", type=int, default=BaselineConfig.img_size)
+    p.add_argument("--batch-size", type=int, default=BaselineConfig.batch_size)
+    p.add_argument("--epochs", type=int, default=BaselineConfig.epochs)
+    p.add_argument("--lr", type=float, default=BaselineConfig.lr)
+    p.add_argument("--weight-decay", type=float, default=BaselineConfig.weight_decay)
+    p.add_argument("--num-workers", type=int, default=BaselineConfig.num_workers)
+    p.add_argument("--val-ratio", type=float, default=BaselineConfig.val_ratio)
+    p.add_argument(
+        "--split-manifest",
+        type=str,
+        default=BaselineConfig.split_manifest,
+        help="JSON split file (e.g. splits/utkface_seed0.json). If omitted, a train/val split is generated.",
+    )
     p.add_argument(
         "--selection-metric",
         type=str,
-        default="val_rmse",
+        default=BaselineConfig.selection_metric,
         choices=VALID_SELECTION_METRICS,
         help="Metric used to decide which epoch becomes best.pt.",
     )
-    p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--hidden-dim", type=int, default=256)
-    p.add_argument("--dropout", type=float, default=0.0)
-    p.add_argument("--lamb", type=float, default=1e-3)
-    p.add_argument("--eval-samples", type=int, default=30, help="Predictive samples for MC Dropout and BBB validation.")
-    p.add_argument("--train-samples", type=int, default=1, help="Posterior samples per minibatch for BBB training.")
-    p.add_argument("--kl-weight", type=float, default=1.0, help="Multiplier on the BBB KL term.")
-    p.add_argument("--bbb-prior-std", type=float, default=1.0)
-    p.add_argument("--bbb-init-rho", type=float, default=-5.0)
-    p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument(
+        "--pretrained",
+        action=argparse.BooleanOptionalAction,
+        default=BaselineConfig.pretrained,
+        help="Initialise the backbone with ImageNet weights.",
+    )
+    p.add_argument("--hidden-dim", type=int, default=BaselineConfig.hidden_dim)
+    p.add_argument(
+        "--dropout", type=float, default=BaselineConfig.dropout, help="Head dropout rate (EDR, EDR-ELBO, MC Dropout)."
+    )
+    p.add_argument(
+        "--lamb", type=float, default=BaselineConfig.lamb, help="Regulariser weight lambda (EDR, EDR-ELBO)."
+    )
+    p.add_argument(
+        "--eval-samples",
+        type=int,
+        default=BaselineConfig.eval_samples,
+        help="Predictive samples for MC Dropout and BBB validation.",
+    )
+    p.add_argument(
+        "--train-samples",
+        type=int,
+        default=BaselineConfig.train_samples,
+        help="Posterior samples per minibatch for BBB training.",
+    )
+    p.add_argument("--kl-weight", type=float, default=BaselineConfig.kl_weight, help="Multiplier on the BBB KL term.")
+    p.add_argument(
+        "--bbb-prior-std",
+        type=float,
+        default=BaselineConfig.bbb_prior_std,
+        help="Std of the N(0, s^2) weight prior (BBB).",
+    )
+    p.add_argument(
+        "--bbb-init-rho",
+        type=float,
+        default=BaselineConfig.bbb_init_rho,
+        help="Initial rho of the posterior std softplus(rho) (BBB).",
+    )
+    p.add_argument("--device", type=str, default=BaselineConfig.device)
     args = p.parse_args()
     return BaselineConfig(**vars(args))
 

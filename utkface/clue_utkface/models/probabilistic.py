@@ -1,3 +1,13 @@
+"""Gaussian-likelihood baselines: MC Dropout and a mean-field variational BNN.
+
+* ``BackboneGaussianRegressor`` predicts a heteroscedastic Gaussian
+  ``N(mean, var)``. With MC dropout enabled at test time it is the MC Dropout
+  baseline (Gal & Ghahramani, 2016).
+* ``BackboneBBBRegressor`` puts a factorised Gaussian posterior on the weights
+  of the two-layer regression head (Bayes by Backprop; Blundell et al., 2015).
+  This is the MFVI-BNN baseline. The image encoder stays deterministic.
+"""
+
 from __future__ import annotations
 
 import math
@@ -6,7 +16,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from .backbones import build_backbone
+from .backbones import ImageNetInputNormalization, build_backbone
 
 
 class MonteCarloDropout(nn.Dropout):
@@ -21,6 +31,8 @@ class MonteCarloDropout(nn.Dropout):
 
 
 class GaussianRegressionHead(nn.Module):
+    """Two-layer MLP returning a Gaussian ``(mean, var)``; ``var`` uses a softplus link."""
+
     def __init__(self, in_features: int, hidden_dim: int = 256, dropout: float = 0.1) -> None:
         super().__init__()
         dropout_layer: nn.Module = nn.Identity()
@@ -46,7 +58,12 @@ class GaussianRegressionHead(nn.Module):
                 module.mc_enabled = enabled
 
 
-class BackboneGaussianRegressor(nn.Module):
+class BackboneGaussianRegressor(ImageNetInputNormalization, nn.Module):
+    """Image encoder plus :class:`GaussianRegressionHead` (the MC Dropout baseline).
+
+    The input is an image batch in [0, 1]; ImageNet normalisation happens inside.
+    """
+
     def __init__(
         self,
         architecture: str = "resnet18",
@@ -59,13 +76,7 @@ class BackboneGaussianRegressor(nn.Module):
         self.encoder, in_dim = build_backbone(architecture=architecture, pretrained=pretrained)
         self.head = GaussianRegressionHead(in_features=in_dim, hidden_dim=hidden_dim, dropout=dropout)
 
-        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
-        self.register_buffer("pixel_mean", mean, persistent=False)
-        self.register_buffer("pixel_std", std, persistent=False)
-
-    def _normalize(self, x: torch.Tensor) -> torch.Tensor:
-        return (x - self.pixel_mean) / self.pixel_std
+        self._register_imagenet_normalization()
 
     def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         x = self._normalize(x)
@@ -73,6 +84,7 @@ class BackboneGaussianRegressor(nn.Module):
         return torch.flatten(feat, 1)
 
     def set_mc_dropout(self, enabled: bool) -> None:
+        """Keep dropout active in ``eval()`` mode, for Monte Carlo prediction."""
         self.head.set_mc_dropout(enabled)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -81,6 +93,13 @@ class BackboneGaussianRegressor(nn.Module):
 
 
 class BayesLinear(nn.Module):
+    """Linear layer with a factorised Gaussian posterior over its weights and biases.
+
+    The posterior is ``N(mu, softplus(rho)^2)`` and the prior is ``N(0, prior_std^2)``.
+    In the forward pass, ``sample=True`` draws one weight sample per call
+    (reparameterisation); ``sample=False`` uses the posterior mean.
+    """
+
     def __init__(
         self,
         in_features: int,
@@ -137,6 +156,7 @@ class BayesLinear(nn.Module):
         return F.linear(x, weight, bias)
 
     def kl_divergence(self) -> torch.Tensor:
+        """Closed-form ``KL(q(w) || p(w))``, summed over all weights and biases."""
         prior_var = self.prior_std.pow(2)
         weight_sigma = self._sigma(self.weight_rho)
         weight_kl = torch.log(self.prior_std / weight_sigma)
@@ -153,6 +173,8 @@ class BayesLinear(nn.Module):
 
 
 class BayesianGaussianRegressionHead(nn.Module):
+    """Two :class:`BayesLinear` layers returning a Gaussian ``(mean, var)``."""
+
     def __init__(
         self,
         in_features: int,
@@ -185,7 +207,12 @@ class BayesianGaussianRegressionHead(nn.Module):
         return self.hidden.kl_divergence() + self.out.kl_divergence()
 
 
-class BackboneBBBRegressor(nn.Module):
+class BackboneBBBRegressor(ImageNetInputNormalization, nn.Module):
+    """Deterministic image encoder plus a Bayes-by-Backprop head (the MFVI-BNN baseline).
+
+    The input is an image batch in [0, 1]; ImageNet normalisation happens inside.
+    """
+
     def __init__(
         self,
         architecture: str = "resnet18",
@@ -204,13 +231,7 @@ class BackboneBBBRegressor(nn.Module):
             init_rho=init_rho,
         )
 
-        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
-        self.register_buffer("pixel_mean", mean, persistent=False)
-        self.register_buffer("pixel_std", std, persistent=False)
-
-    def _normalize(self, x: torch.Tensor) -> torch.Tensor:
-        return (x - self.pixel_mean) / self.pixel_std
+        self._register_imagenet_normalization()
 
     def extract_features(self, x: torch.Tensor) -> torch.Tensor:
         x = self._normalize(x)
@@ -226,6 +247,7 @@ class BackboneBBBRegressor(nn.Module):
 
 
 def gaussian_nll_loss(mean: torch.Tensor, y: torch.Tensor, var: torch.Tensor) -> torch.Tensor:
+    """Batch-mean Gaussian negative log-likelihood, with the variance clamped at 1e-6."""
     var = var.clamp_min(1e-6)
     return (0.5 * torch.log(2.0 * math.pi * var) + 0.5 * (y - mean).pow(2) / var).mean()
 

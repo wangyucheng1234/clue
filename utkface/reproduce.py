@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Main UTKFace reproduction launcher; the scientific source files are unchanged.
+"""Reproduce the UTKFace age-regression experiments of the CLUE paper.
 
-All training settings below follow the recovered completed 20-epoch runs.
-This launcher uses only the standard library; ML imports occur in the original
-scripts when training, evaluation or timing is explicitly requested.
+Subcommands: "reference" exports the results tables from the bundled run
+records; "plan" prints the 18 training commands (six methods, seeds 0-2);
+"train", "evaluate" and "timing" run the experiments; "collect" aggregates
+evaluation records into tables; "check-data" verifies a UTKFace copy against
+the fixed split. The training settings are those of the reported 20-epoch runs.
+This launcher uses only the Python standard library; PyTorch is needed only by
+the scripts it calls for train, evaluate and timing.
 """
 import argparse
 import collections
@@ -20,10 +24,13 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+# Fixed train/validation/test split (18,988 / 2,360 / 2,360 images), shared by all seeds.
 SPLIT = HERE / "splits/utkface_seed0.json"
+# Code identifiers of the six methods, in table order; LABELS gives the paper names.
 METHODS = ("bbb", "der", "der_elbo", "mc_dropout", "fixed_noise", "variable_noise")
 LABELS = {"bbb": "MFVI-BNN", "der": "EDR", "der_elbo": "EDR-ELBO",
           "mc_dropout": "MC Dropout", "fixed_noise": "CLUE", "variable_noise": "CLUE-H"}
+# Method labels used in reference.csv / reference_timing.csv -> code identifiers.
 REFERENCE_NAMES = {"BBB": "bbb", "DER": "der", "DER-ELBO": "der_elbo",
                    "MC-Dropout": "mc_dropout", "CLUE-fixed": "fixed_noise",
                    "CLUE-variable": "variable_noise"}
@@ -33,16 +40,19 @@ COVERAGE = tuple("coverage_" + str(level) for level in (50, 80, 90, 95))
 
 
 def run_dir(root, seed, method, standalone=False):
+    """Run directory: root/seed_<seed>/utkface_<method>, or root/utkface_<method> if standalone."""
     parent = root if standalone else root / ("seed_" + str(seed))
     return parent / ("utkface_" + method)
 
 
 def read_csv(path):
+    """Read a CSV file into a list of dicts."""
     with path.open(newline="") as handle:
         return list(csv.DictReader(handle))
 
 
 def write_csv(path, rows):
+    """Write dicts to CSV; columns are the union of keys in first-seen order."""
     fields = list(dict.fromkeys(key for row in rows for key in row))
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
@@ -51,6 +61,10 @@ def write_csv(path, rows):
 
 
 def check_data(data_root, packed_data=None):
+    """Check the split sizes, that the splits are disjoint, and that every image exists.
+
+    The images must be in ``data_root`` and, if given, in the SQLite cache ``packed_data``.
+    """
     manifest = json.loads(SPLIT.read_text())
     splits = [set(manifest[k]) for k in ("train_files", "val_files", "test_files")]
     if [len(s) for s in splits] != [18988, 2360, 2360]:
@@ -73,6 +87,7 @@ def check_data(data_root, packed_data=None):
 
 
 def data_flags(args):
+    """Data-location flags shared by the training, evaluation and timing scripts."""
     flags = ["--data-root", str(args.data_root.resolve()), "--split-manifest", str(SPLIT)]
     if args.packed_data is not None:
         flags += ["--packed-data", str(args.packed_data.resolve())]
@@ -80,6 +95,7 @@ def data_flags(args):
 
 
 def train_commands(args):
+    """Yield the 18 training commands, seeds 0-2 by METHODS, with every hyperparameter explicit."""
     for seed in range(3):
         for method in METHODS:
             clue = method.endswith("_noise")
@@ -108,11 +124,13 @@ def train_commands(args):
 
 
 def execute(command):
+    """Echo a command and run it from this directory, stopping on failure."""
     print(" ".join(shlex.quote(str(x)) for x in command), flush=True)
     subprocess.run(command, cwd=str(HERE), check=True)
 
 
 def new_output(path):
+    """Create a fresh output directory; refuse to overwrite an existing path."""
     path = path.resolve()
     if path.exists() or path.is_symlink():
         raise ValueError("Choose a new output directory; this path already exists: " + str(path))
@@ -121,6 +139,7 @@ def new_output(path):
 
 
 def require_checkpoints(root, seeds, standalone=False):
+    """Map (seed, method) to best.pt for every method and the given seeds; fail if any is missing."""
     paths = {(seed, method): run_dir(root.resolve(), seed, method, standalone) / "best.pt"
              for seed in seeds for method in METHODS}
     missing = [str(p) for p in paths.values() if not p.is_file()]
@@ -130,6 +149,11 @@ def require_checkpoints(root, seeds, standalone=False):
 
 
 def validated_groups(rows):
+    """Group evaluation records by method after checking that they form the complete 6 x 3 design.
+
+    Each record must be on the 2,360-image test split with a ResNet-18 backbone
+    and have finite metrics.
+    """
     groups = collections.defaultdict(list)
     seen = set()
     for row in rows:
@@ -152,6 +176,7 @@ def validated_groups(rows):
 
 
 def export(rows, output, historical_timing=None):
+    """Write runs.csv, summary.csv, main.md and main.tex (mean and sample SD over seeds 0-2)."""
     groups = validated_groups(rows)
     summary = []
     lookup = {}
@@ -190,6 +215,7 @@ def export(rows, output, historical_timing=None):
 
 
 def collect(root, output):
+    """Gather the 18 test_metrics.json records under root and export the tables to output."""
     rows = []
     for seed in range(3):
         for method in METHODS:
@@ -204,6 +230,7 @@ def collect(root, output):
 
 
 def main():
+    """Command-line entry point; see the module docstring for the subcommands."""
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command")
     reference = subs.add_parser("reference", help="Export bundled historical results without ML dependencies")

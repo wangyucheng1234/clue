@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Fair prediction-time benchmark for UTKFace checkpoints.
+"""Prediction-time benchmark for UTKFace checkpoints (the timing column of the results table).
 
-The existing ``prediction_time_sec`` in ``eval_checkpoint.py`` measures the whole
-prediction loop, including DataLoader iteration, image decoding/resizing,
-SQLite/cache reads, host-to-device transfer, and model inference. That makes
-single-run comparisons noisy.
-
-This script separates setup/data caching from repeated predictive forward timing:
+``prediction_time_sec`` in ``eval_checkpoint.py`` times the whole prediction
+loop: DataLoader iteration, image decoding and resizing, SQLite reads,
+host-to-device transfer and model inference. Single runs of it are noisy.
+This script separates data preparation from the predictive forward passes:
 
   1. Load each checkpoint and build the requested evaluation split.
-  2. Cache all evaluation batches once, optionally on the GPU.
-  3. Run warmup passes.
-  4. Time repeated predictive passes with CUDA synchronization.
-  5. Report median/mean/std timing and throughput.
+  2. Cache all evaluation batches once (on the GPU by default).
+  3. Run warm-up passes.
+  4. Time repeated predictive passes, synchronising CUDA before and after.
+  5. Report the median, mean and standard deviation of the pass time, and the throughput.
+
+A predictive pass is one forward pass for CLUE, CLUE-H, EDR and EDR-ELBO, and
+``predictive_samples`` stochastic forward passes for MC Dropout and MFVI-BNN.
 
 Example:
 
@@ -36,17 +37,12 @@ from typing import Dict, Iterable, List, Tuple
 
 import torch
 
-from eval_checkpoint import (
-    build_loader,
-    build_scaler,
-    default_device,
-    find_default_split_manifest,
-    load_model,
-    normalize_baseline_method,
-    resolve_eval_split,
-)
+from clue_utkface.checkpoints import build_scaler, default_device, load_model
+from clue_utkface.data import build_eval_loader, find_default_split_manifest, resolve_eval_split
+from clue_utkface.utils import normalize_baseline_method, synchronize_if_cuda
 
 
+# (label, checkpoint) pairs, relative to this directory, as written by ``reproduce.py train``.
 DEFAULT_CHECKPOINTS: Tuple[Tuple[str, str], ...] = (
     ("BBB", "outputs/utkface_bbb/best.pt"),
     ("DER", "outputs/utkface_der/best.pt"),
@@ -57,12 +53,8 @@ DEFAULT_CHECKPOINTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
-def sync_device(device: str) -> None:
-    if str(device).startswith("cuda") and torch.cuda.is_available():
-        torch.cuda.synchronize()
-
-
 def resolve_path(path_value: object | None, base_dir: Path) -> str | None:
+    """Resolve a relative path against ``base_dir``; ``None`` stays ``None``."""
     if path_value is None:
         return None
     path = Path(str(path_value))
@@ -72,6 +64,7 @@ def resolve_path(path_value: object | None, base_dir: Path) -> str | None:
 
 
 def parse_checkpoint_spec(spec: str) -> Tuple[str, str]:
+    """Split ``label=path`` into ``(label, path)``; without a label, the parent directory name is used."""
     if "=" in spec:
         label, path = spec.split("=", 1)
         label = label.strip()
@@ -85,6 +78,7 @@ def parse_checkpoint_spec(spec: str) -> Tuple[str, str]:
 
 
 def resolve_checkpoint_items(specs: List[str] | None, repo_dir: Path) -> List[Tuple[str, str]]:
+    """Absolute ``(label, checkpoint)`` pairs; a directory stands for its ``best.pt``."""
     items = [parse_checkpoint_spec(spec) for spec in specs] if specs else list(DEFAULT_CHECKPOINTS)
     resolved: List[Tuple[str, str]] = []
     for label, raw_path in items:
@@ -98,12 +92,14 @@ def resolve_checkpoint_items(specs: List[str] | None, repo_dir: Path) -> List[Tu
 
 
 def run_type_from_config(config: Dict[str, object]) -> str:
+    """Run identifier, as reported by ``eval_checkpoint.py`` (e.g. ``clue_fixed_noise``, ``der``)."""
     if "variant" in config:
         return f"clue_{config['variant']}"
     return normalize_baseline_method(str(config["method"]))
 
 
 def predictive_sample_count(config: Dict[str, object], override: int | None) -> int:
+    """Forward passes per prediction: 1 for single-pass methods, ``eval_samples`` (or ``override``) otherwise."""
     if "variant" in config:
         return 1
     method = normalize_baseline_method(str(config["method"]))
@@ -119,6 +115,7 @@ def predictive_forward(
     config: Dict[str, object],
     num_samples: int,
 ) -> None:
+    """The forward computation of one prediction for a batch (outputs are discarded)."""
     if "variant" in config:
         _ = model(xb)
         return
@@ -142,6 +139,7 @@ def predictive_forward(
 
 
 def set_sampling_mode(model: torch.nn.Module, config: Dict[str, object], enabled: bool) -> None:
+    """Switch test-time dropout on or off for MC Dropout models; other models are unchanged."""
     if "method" not in config:
         return
     method = normalize_baseline_method(str(config["method"]))
@@ -154,6 +152,7 @@ def cache_eval_batches(
     device: str,
     cache_device: str,
 ) -> Tuple[List[torch.Tensor], float, int]:
+    """Materialise all input batches once; return ``(batches, cache_time_sec, n_samples)``."""
     if cache_device not in {"cpu", "device"}:
         raise ValueError("--cache-device must be 'cpu' or 'device'.")
 
@@ -166,7 +165,7 @@ def cache_eval_batches(
         if cache_device == "device":
             xb = xb.to(device, non_blocking=True)
         cached.append(xb)
-    sync_device(device)
+    synchronize_if_cuda(device)
     cache_time = time.perf_counter() - start
 
     return cached, cache_time, n_samples
@@ -181,13 +180,14 @@ def timed_prediction_pass(
     cache_device: str,
     num_samples: int,
 ) -> float:
-    sync_device(device)
+    """Wall-clock seconds for one predictive pass over all cached batches."""
+    synchronize_if_cuda(device)
     start = time.perf_counter()
     for xb in cached_batches:
         if cache_device == "cpu":
             xb = xb.to(device, non_blocking=True)
         predictive_forward(model, xb, config, num_samples=num_samples)
-    sync_device(device)
+    synchronize_if_cuda(device)
     return time.perf_counter() - start
 
 
@@ -197,6 +197,7 @@ def benchmark_checkpoint(
     args: argparse.Namespace,
     repo_dir: Path,
 ) -> Dict[str, object]:
+    """Load one checkpoint, cache its evaluation split, and time ``args.repeats`` predictive passes."""
     checkpoint = torch.load(checkpoint_path, map_location=args.device)
     model, config = load_model(checkpoint, args.device)
     model.eval()
@@ -223,7 +224,7 @@ def benchmark_checkpoint(
     num_workers = int(args.num_workers if args.num_workers is not None else config.get("num_workers", 4))
     img_size = int(config.get("img_size", 224))
 
-    dataset, loader = build_loader(
+    dataset, loader = build_eval_loader(
         data_root=data_root,
         packed_data=packed_data,
         files=files,
@@ -299,12 +300,14 @@ def benchmark_checkpoint(
 
 
 def write_json(path: str, obj: object) -> None:
+    """Write ``obj`` as indented JSON, creating parent directories."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(obj, f, indent=2)
 
 
 def write_csv(path: str, rows: List[Dict[str, object]]) -> None:
+    """Write the summary CSV (a fixed subset of the result fields)."""
     if not rows:
         return
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -335,6 +338,7 @@ def write_csv(path: str, rows: List[Dict[str, object]]) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Command-line options; unset data and loader options fall back to each checkpoint's config."""
     parser = argparse.ArgumentParser(
         description="Benchmark fair prediction time for saved UTKFace checkpoints."
     )
@@ -374,6 +378,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Benchmark every requested checkpoint and write the JSON and CSV summaries."""
     args = parse_args()
     if args.repeats <= 0:
         raise ValueError("--repeats must be positive.")

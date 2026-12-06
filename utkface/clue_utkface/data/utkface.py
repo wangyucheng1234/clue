@@ -1,3 +1,11 @@
+"""UTKFace datasets, fixed splits and image transforms (Appendix E.5.1).
+
+The age label is the first underscore-separated field of each UTKFace
+filename (``<age>_<gender>_<race>_<date>.jpg.chip.jpg``); the other fields are
+not used. Images are returned as tensors in [0, 1]; ImageNet normalisation is
+applied inside the models.
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,6 +23,8 @@ from torchvision import transforms
 
 
 class StandardScaler1D:
+    """Standardise scalar regression targets with the mean and standard deviation of the training split."""
+
     def __init__(self) -> None:
         self.mean_: Optional[float] = None
         self.std_: Optional[float] = None
@@ -39,11 +49,21 @@ class StandardScaler1D:
 
 @dataclass(frozen=True)
 class UTKFaceSample:
+    """A single image reference (file path or packed filename) and its age."""
+
     path: str
     age: float
 
 
 class UTKFaceAgeDataset(Dataset):
+    """Age-regression dataset that reads UTKFace images from a flat directory.
+
+    ``file_list`` restricts the dataset to the given filenames (e.g. one split);
+    files whose name does not start with an integer age are skipped. Items are
+    ``(image, target)`` with target shape ``[1]``, standardised when a
+    ``target_scaler`` is given.
+    """
+
     IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
     def __init__(
@@ -77,6 +97,7 @@ class UTKFaceAgeDataset(Dataset):
 
     @staticmethod
     def _parse_age(fname: str) -> Optional[int]:
+        """Return the integer age encoded in a UTKFace filename, or ``None``."""
         try:
             return int(os.path.basename(fname).split("_")[0])
         except Exception:
@@ -102,6 +123,12 @@ class UTKFaceAgeDataset(Dataset):
 
 
 class PackedUTKFaceAgeDataset(Dataset):
+    """Same interface as ``UTKFaceAgeDataset``, reading raw image bytes from the
+    SQLite cache written by ``pack_utkface.py``.
+
+    The SQLite connection is opened lazily in each DataLoader worker.
+    """
+
     def __init__(
         self,
         packed_path: str,
@@ -179,6 +206,7 @@ class PackedUTKFaceAgeDataset(Dataset):
 
 
 def list_valid_utkface_files(root: str) -> List[str]:
+    """Sorted image filenames in ``root`` that carry a parseable age."""
     return [
         f for f in sorted(os.listdir(root))
         if f.lower().endswith(UTKFaceAgeDataset.IMG_EXTS)
@@ -187,6 +215,7 @@ def list_valid_utkface_files(root: str) -> List[str]:
 
 
 def make_utkface_transforms(img_size: int = 224):
+    """Training transform (resize, horizontal flip, colour jitter) and evaluation transform (resize only)."""
     train_tf = transforms.Compose([
         transforms.Resize((img_size, img_size)),
         transforms.RandomHorizontalFlip(),
@@ -274,6 +303,7 @@ def build_split_manifest(
     age_bin_size: int = 5,
     source: str = "generated",
 ) -> Dict[str, object]:
+    """Assemble a JSON-serialisable split manifest."""
     return {
         "data_root": os.path.abspath(root),
         "source": source,
@@ -289,6 +319,10 @@ def build_split_manifest(
 
 
 def validate_split_manifest(manifest: Dict[str, object], root: Optional[str] = None) -> None:
+    """Check manifest structure and disjointness; if ``root`` is given, check that all files exist.
+
+    A missing ``test_files`` entry is filled in as an empty list.
+    """
     required = {"train_files", "val_files"}
     missing = required - manifest.keys()
     if missing:
@@ -319,11 +353,13 @@ def validate_split_manifest(manifest: Dict[str, object], root: Optional[str] = N
 
 
 def save_split_manifest(path: str, manifest: Dict[str, object]) -> None:
+    """Write a split manifest as indented JSON."""
     with open(path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
 
 
 def load_split_manifest(path: str, root: Optional[str] = None) -> Dict[str, object]:
+    """Read and validate a split manifest."""
     with open(path, "r", encoding="utf-8") as f:
         manifest = json.load(f)
     validate_split_manifest(manifest, root=root)
@@ -338,6 +374,13 @@ def make_train_val_test_split(
     stratify_by_age: bool = False,
     age_bin_size: int = 5,
 ) -> Tuple[List[str], List[str], List[str]]:
+    """Random train/validation/test split of the valid files in ``root``.
+
+    With ``stratify_by_age``, files are grouped into ``age_bin_size``-year bins
+    and each bin is split with the given ratios. The fixed split in
+    ``splits/utkface_seed0.json`` used seed 0, 10% validation, 10% test and
+    5-year age bins.
+    """
     if val_ratio < 0.0 or test_ratio < 0.0 or (val_ratio + test_ratio) >= 1.0:
         raise ValueError("val_ratio and test_ratio must be >= 0 and sum to less than 1.")
     if stratify_by_age and age_bin_size <= 0:
@@ -404,6 +447,7 @@ def create_split_manifest(
     stratify_by_age: bool = False,
     age_bin_size: int = 5,
 ) -> Dict[str, object]:
+    """Generate a train/validation/test split and return it as a manifest."""
     train_files, val_files, test_files = make_train_val_test_split(
         root=root,
         val_ratio=val_ratio,
@@ -433,6 +477,7 @@ def make_train_val_split(
     stratify_by_age: bool = False,
     age_bin_size: int = 5,
 ) -> Tuple[List[str], List[str]]:
+    """Train/validation split without a test split (used when no manifest is given)."""
     if not (0.0 < val_ratio < 1.0):
         raise ValueError("val_ratio must be in (0, 1)")
 
